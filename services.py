@@ -51,10 +51,29 @@ class AppError(Exception):
 # det nya lagret fanns.
 DEFAULT_WAREHOUSE = "legacy"
 
+# "all" = båda lagren i en och samma lista, som i skrivbordsprogrammet. Gäller
+# listor och sökningar. Allt som rör EN artikel (visa, spara, räkna, saldo)
+# anropas med artikelns eget lager - id är bara unikt inom ett lager.
+ALL_WAREHOUSES = "all"
+# Nya artiklar läggs alltid i nya lagret.
+NEW_ITEM_WAREHOUSE = "lager"
+
+
+def _warehouse_keys(warehouse):
+    """Lagren ett anrop gäller: ett, eller alla för "all"."""
+    if warehouse == ALL_WAREHOUSES:
+        return list(db.WAREHOUSES)
+    key = warehouse or DEFAULT_WAREHOUSE
+    if key not in db.WAREHOUSES:
+        raise AppError("Okänt lager.")
+    return [key]
+
 
 def _tables(warehouse):
     """(artikeltabell, historiktabell, transaktionstabell, inställningar) för
     ett lager. Namnen kommer från db.WAREHOUSES, aldrig från anropet."""
+    if warehouse == ALL_WAREHOUSES:
+        raise AppError("Ange vilket lager artikeln ligger i.")
     cfg = db.WAREHOUSES.get(warehouse or DEFAULT_WAREHOUSE)
     if not cfg:
         raise AppError("Okänt lager.")
@@ -187,6 +206,10 @@ def _decorate(row, subcat_map, cfg):
     item["main_label"] = main_label
     item["sub_label"] = sub_label
     item["subcategory"] = sub_name
+    # Vilket lager artikeln ligger i - behövs för att kunna öppna och ändra
+    # den när båda lagren visas i samma lista.
+    item["warehouse"] = next((k for k, c in db.WAREHOUSES.items() if c is cfg), "")
+    item["warehouse_name"] = cfg.get("menu", "")
 
     # Kategorin som gäller (ur artikelnumret, annars den sparade). Saknas
     # båda används huvudkategorin som står på artikeln.
@@ -234,6 +257,9 @@ def _summary(rows):
 # ---------------------------------------------------------------- artiklar: läsa
 
 def _matches_search(item, search_text):
+    """Alla ord i sökningen ska finnas på artikeln. OE-nummer, artikelnummer
+    och streckkod hittas även utan skiljetecken, så att "81271206220" hittar
+    "81.27120-6220" (och tvärtom)."""
     if not search_text:
         return True
     haystack = " ".join(
@@ -244,7 +270,14 @@ def _matches_search(item, search_text):
             "supplier_name",
         )
     ).lower()
-    return search_text in haystack
+    if all(word in haystack for word in search_text.split()):
+        return True
+    wanted = db.oe_nyckel(search_text).lower()
+    if len(wanted) < 3:
+        return False
+    numbers = [db.oe_nyckel(n) for n in db.dela_oe_nummer(item.get("oem") or "")]
+    numbers += [db.oe_nyckel(str(item.get(key) or "")) for key in ("org_article_no", "article_number", "barcode")]
+    return any(wanted in n.lower() for n in numbers if n)
 
 
 SORTABLE = set(ALL_COLUMN_KEYS) | {"product_name", "main_label", "sub_label", "updated_at", "id"}
@@ -252,16 +285,19 @@ SORTABLE = set(ALL_COLUMN_KEYS) | {"product_name", "main_label", "sub_label", "u
 
 def list_items(conn, search=None, main_category=None, vehicle_brand=None,
                shelf_location=None, item_ids=None, sort="product_name", descending=False,
-               warehouse=None):
-    items_t, hist_t, tx_t, cfg = _tables(warehouse)
-    with conn.cursor(row_factory=dict_row) as cur:
-        # Arkiverade artiklar visas bara i Arkiv i skrivbordsprogrammet.
-        cur.execute(f"SELECT {ITEM_COLUMNS} FROM {items_t} WHERE NOT archived")
-        rows = cur.fetchall()
-
+               warehouse=None, in_stock=False):
     subcat_map = load_subcategory_map(conn)
-    items = [_decorate(r, subcat_map, cfg) for r in rows]
+    items = []
+    for key in _warehouse_keys(warehouse):
+        items_t, hist_t, tx_t, cfg = _tables(key)
+        with conn.cursor(row_factory=dict_row) as cur:
+            # Arkiverade artiklar visas bara i Arkiv i skrivbordsprogrammet.
+            cur.execute(f"SELECT {ITEM_COLUMNS} FROM {items_t} WHERE NOT archived")
+            items += [_decorate(r, subcat_map, cfg) for r in cur.fetchall()]
 
+    if in_stock:
+        # "Dölj saldo 0"
+        items = [i for i in items if int(i.get("quantity") or 0) > 0]
     search_text = (search or "").strip().lower()
     if search_text:
         items = [i for i in items if _matches_search(i, search_text)]
@@ -281,8 +317,9 @@ def list_items(conn, search=None, main_category=None, vehicle_brand=None,
         sl = shelf_location.strip().lower()
         items = [i for i in items if (i.get("shelf_location") or "").strip().lower() == sl]
     if item_ids:
-        wanted = set(item_ids)
-        items = [i for i in items if i["id"] in wanted]
+        # Antingen id (ett lager) eller "lager:12" när båda lagren visas.
+        wanted = {str(x) for x in item_ids}
+        items = [i for i in items if str(i["id"]) in wanted or f"{i['warehouse']}:{i['id']}" in wanted]
 
     sort_key = sort if sort in SORTABLE else "product_name"
 
@@ -311,26 +348,35 @@ def get_item(conn, item_id: int, warehouse=None):
 
 
 def find_by_barcode(conn, barcode: str, warehouse=None):
-    items_t, hist_t, tx_t, cfg = _tables(warehouse)
     barcode = (barcode or "").strip()
     if not barcode:
         raise AppError("Streckkod saknas.")
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            f"""
-            SELECT {ITEM_COLUMNS}
-            FROM {items_t}
-            WHERE UPPER(TRIM(barcode)) = UPPER(%s)
-              AND NOT archived
-            """,
-            (barcode,),
-        )
-        matches = cur.fetchall()
-    if not matches:
+    subcat_map = load_subcategory_map(conn)
+    found = []
+    for key in _warehouse_keys(warehouse):
+        items_t, hist_t, tx_t, cfg = _tables(key)
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT {ITEM_COLUMNS}
+                FROM {items_t}
+                WHERE UPPER(TRIM(barcode)) = UPPER(%s)
+                  AND NOT archived
+                """,
+                (barcode,),
+            )
+            matches = cur.fetchall()
+        if len(matches) > 1:
+            raise AppError(
+                f"Flera artiklar har streckkod {barcode} i {cfg.get('menu', key)}. Rätta dubletten.", 409
+            )
+        found += [_decorate(m, subcat_map, cfg) for m in matches]
+    if not found:
         raise AppError(f"Ingen artikel hittades för streckkod: {barcode}", 404)
-    if len(matches) > 1:
-        raise AppError(f"Flera artiklar har streckkod {barcode}. Rätta dublett i databasen.", 409)
-    return _decorate(matches[0], load_subcategory_map(conn), cfg)
+    # Samma artikel kan finnas i båda lagren: den som har saldo visas, och
+    # finns det i båda går gamla lagret först (det ska tömmas först).
+    found.sort(key=lambda i: (int(i.get("quantity") or 0) <= 0, i["warehouse"] != "legacy"))
+    return found[0]
 
 
 # ---------------------------------------------------------------- artiklar: skriva
@@ -512,6 +558,8 @@ def _history_changes(old: dict, new: dict):
 
 
 def create_item(conn, data: dict, warehouse=None):
+    if warehouse == ALL_WAREHOUSES:
+        warehouse = NEW_ITEM_WAREHOUSE
     items_t, hist_t, tx_t, cfg = _tables(warehouse)
     values = _clean_item_input(data)
     _check_org_article_no_free(conn, values["org_article_no"], warehouse=warehouse)
@@ -776,7 +824,7 @@ def scan(conn, barcode: str, mode: str, qty: int, warehouse=None):
         }
 
     delta = qty if mode == "in" else -qty
-    item, tx = adjust_quantity(conn, item["id"], delta, barcode=barcode.strip(), note="Scan", warehouse=warehouse)
+    item, tx = adjust_quantity(conn, item["id"], delta, barcode=barcode.strip(), note="Scan", warehouse=item["warehouse"])
     sign = "+" if delta > 0 else ""
     return {
         "item": item,
@@ -855,25 +903,32 @@ def undo_transaction(conn, tx_id: int, warehouse=None):
 
 
 def list_transactions(conn, item_id: int = None, limit: int = 100, warehouse=None):
-    items_t, hist_t, tx_t, cfg = _tables(warehouse)
     limit = max(1, min(int(limit), 1000))
-    sql = f"""
-        SELECT t.id, t.item_id, t.barcode, t.action_type, t.qty_change, t.qty_before,
-               t.qty_after, t.note,
-               t.created_at AT TIME ZONE current_setting('TimeZone') AS created_at,
-               i.product_name, i.article_number
-        FROM {tx_t} t
-        LEFT JOIN {items_t} i ON i.id = t.item_id
-    """
-    params = []
-    if item_id is not None:
-        sql += " WHERE t.item_id = %s"
-        params.append(item_id)
-    sql += " ORDER BY t.created_at DESC, t.id DESC LIMIT %s"
-    params.append(limit)
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(sql, params)
-        return cur.fetchall()
+    rows = []
+    for key in _warehouse_keys(warehouse):
+        items_t, hist_t, tx_t, cfg = _tables(key)
+        sql = f"""
+            SELECT t.id, t.item_id, t.barcode, t.action_type, t.qty_change, t.qty_before,
+                   t.qty_after, t.note,
+                   t.created_at AT TIME ZONE current_setting('TimeZone') AS created_at,
+                   i.product_name, i.article_number
+            FROM {tx_t} t
+            LEFT JOIN {items_t} i ON i.id = t.item_id
+        """
+        params = []
+        if item_id is not None:
+            sql += " WHERE t.item_id = %s"
+            params.append(item_id)
+        sql += " ORDER BY t.created_at DESC, t.id DESC LIMIT %s"
+        params.append(limit)
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            for row in cur.fetchall():
+                row = dict(row)
+                row["warehouse"] = key
+                rows.append(row)
+    rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+    return rows[:limit]
 
 
 # ---------------------------------------------------------------- historik
@@ -891,24 +946,29 @@ def delete_history_entry(conn, history_id: int, warehouse=None):
 # ---------------------------------------------------------------- dubbletter
 
 def duplicates(conn, warehouse=None):
-    items_t, hist_t, tx_t, cfg = _tables(warehouse)
-    result = {
-        "org_article_no": db.find_duplicate_values(conn, "org_article_no", items_t),
-        "article_number": db.find_duplicate_values(conn, "article_number", items_t),
-    }
-    # Streckkod är inte unik i databasen, men scan-läget kräver att den är det.
-    with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            f"""
-            SELECT UPPER(BTRIM(barcode)) AS value, COUNT(*) AS cnt, ARRAY_AGG(id ORDER BY id) AS ids
-            FROM {items_t}
-            WHERE barcode IS NOT NULL AND BTRIM(barcode) <> ''
-            GROUP BY UPPER(BTRIM(barcode))
-            HAVING COUNT(*) > 1
-            ORDER BY value
-            """
-        )
-        result["barcode"] = [{"value": r["value"], "count": r["cnt"], "ids": r["ids"]} for r in cur.fetchall()]
+    """Dubbletter söks inom varje lager för sig: samma artikel får finnas i
+    både Lager och Gamla lagret."""
+    result = {"org_article_no": [], "article_number": [], "barcode": []}
+    for key in _warehouse_keys(warehouse):
+        items_t, hist_t, tx_t, cfg = _tables(key)
+        extra = {"warehouse": key, "warehouse_name": cfg.get("menu", key)}
+        for column in ("org_article_no", "article_number"):
+            result[column] += [dict(g, **extra) for g in db.find_duplicate_values(conn, column, items_t)]
+        # Streckkod är inte unik i databasen, men scan-läget kräver att den är det.
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT UPPER(BTRIM(barcode)) AS value, COUNT(*) AS cnt, ARRAY_AGG(id ORDER BY id) AS ids
+                FROM {items_t}
+                WHERE barcode IS NOT NULL AND BTRIM(barcode) <> '' AND NOT archived
+                GROUP BY UPPER(BTRIM(barcode))
+                HAVING COUNT(*) > 1
+                ORDER BY value
+                """
+            )
+            result["barcode"] += [
+                dict(value=r["value"], count=r["cnt"], ids=r["ids"], **extra) for r in cur.fetchall()
+            ]
     return result
 
 
@@ -1123,6 +1183,7 @@ def build_export(conn, req: dict, warehouse=None):
         shelf_location=req.get("shelf_location"),
         item_ids=req.get("item_ids"),
         warehouse=warehouse,
+        in_stock=bool(req.get("in_stock")),
     )
     # Samma ordning som listan: huvudkategori, underkategori, produktnamn.
     items.sort(key=lambda i: (i["main_label"], i["sub_label"], (i["product_name"] or "").lower()))

@@ -3,7 +3,7 @@
 
 'use strict';
 
-const APP_VERSION = '2026-12-30';   // visas på inloggningssidan och under Mer
+const APP_VERSION = '2026-12-30b';   // visas på inloggningssidan och under Mer
 
 // ---------------------------------------------------------------- helpers
 
@@ -55,8 +55,9 @@ const API = {
 
   async req(method, path, { query, body, raw } = {}) {
     let url = this.base + path;
-    // Varje anrop talar om vilket lager det gäller ("lager" = nya, "legacy" = gamla).
-    const q = Object.entries({ ...(query || {}), warehouse: App.warehouse }).filter(([, v]) => v !== undefined && v !== null && v !== '');
+    // Listor och sökningar gäller båda lagren ("all"). Anrop som rör EN artikel
+    // skickar med artikelns eget lager (query.warehouse) - id är bara unikt inom ett lager.
+    const q = Object.entries({ warehouse: App.warehouse, ...(query || {}) }).filter(([, v]) => v !== undefined && v !== null && v !== '');
     if (q.length) url += '?' + new URLSearchParams(q).toString();
     const headers = { Accept: 'application/json' };
     if (this.token) headers.Authorization = 'Bearer ' + this.token;
@@ -82,8 +83,8 @@ const API = {
   },
   get: (p, query) => API.req('GET', p, { query }),
   post: (p, body, query) => API.req('POST', p, { body, query }),
-  put: (p, body) => API.req('PUT', p, { body }),
-  del: (p) => API.req('DELETE', p),
+  put: (p, body, query) => API.req('PUT', p, { body, query }),
+  del: (p, query) => API.req('DELETE', p, { query }),
 };
 
 // ---------------------------------------------------------------- app state & routing
@@ -92,9 +93,9 @@ const App = {
   user: null,
   meta: null,
   route: '',
-  // Vilket lager appen visar: 'lager' (nya, förvalt) eller 'legacy' (gamla lagret).
-  warehouse: localStorage.getItem('momentus.warehouse') === 'legacy' ? 'legacy' : 'lager',
-  filters: { search: '', main_category: '', vehicle_brand: '', shelf_location: '', sort: 'product_name', desc: false, grouped: true },
+  // Lager och Gamla lagret visas i en och samma lista, som i skrivbordsprogrammet.
+  warehouse: 'all',
+  filters: { search: '', main_category: '', vehicle_brand: '', shelf_location: '', in_stock: false, sort: 'product_name', desc: false, grouped: true },
   scan: { mode: 'lookup', qty: 1, lastItem: null, lastTx: null, status: '' },
   itemsCache: null,
 
@@ -116,23 +117,6 @@ const App = {
 
   async loadMeta() {
     try { this.meta = await API.get('/meta'); } catch { /* shown on use */ }
-  },
-
-  /** Inställningarna för lagret som visas (från /meta), eller null. */
-  whCfg() {
-    return ((this.meta && this.meta.warehouses) || []).find((w) => w.key === this.warehouse) || null;
-  },
-
-  setWarehouse(key) {
-    if (key !== 'lager' && key !== 'legacy') return;
-    this.warehouse = key;
-    localStorage.setItem('momentus.warehouse', key);
-    // Filter, cache och senaste scan hör till det andra lagret - börja om.
-    Object.assign(this.filters, { search: '', main_category: '', vehicle_brand: '', shelf_location: '' });
-    this.itemsCache = null;
-    InventoryScreen.open.clear();
-    Object.assign(this.scan, { lastItem: null, lastTx: null, status: '', statusCls: '' });
-    CountScreen.items = null;
   },
 
   async login(username, password) {
@@ -168,7 +152,7 @@ const App = {
     this.route = hash;
     Scanner.stop();
     if (parts[0] === 'inventory') InventoryScreen.render();
-    else if (parts[0] === 'item') ItemScreen.render(Number(parts[1]));
+    else if (parts[0] === 'item') ItemScreen.render(parts[1], Number(parts[2]));
     else if (parts[0] === 'scan') ScanScreen.render();
     else if (parts[0] === 'count') CountScreen.render();
     else if (parts[0] === 'more' && parts[1] === 'transactions') TransactionsScreen.render();
@@ -197,17 +181,21 @@ function tabbar(active) {
     `<button class="${active === id ? 'active' : ''}" data-nav="#/${id}">${icon}<span>${esc(t(key))}</span></button>`).join('')}</nav>`;
 }
 
-// Växla mellan nya Lager och Gamla lagret. Visas överst på Lager, Scanna och Mer.
-function warehouseSwitch() {
-  return `<div class="segmented" id="wh-switch">${['lager', 'legacy'].map((k) =>
-    `<button type="button" data-wh="${k}" class="${App.warehouse === k ? 'active' : ''}">${esc(t('warehouse.' + k))}</button>`).join('')}</div>`;
-}
-function bindWarehouseSwitch(onChange) {
-  $$('#wh-switch [data-wh]').forEach((b) => b.onclick = () => {
-    if (b.dataset.wh === App.warehouse) return;
-    App.setWarehouse(b.dataset.wh);
-    onChange();
-  });
+// Hjälpare för artiklar från två lager: nyckel som är unik över båda, länken
+// till artikeln och lagret som frågeparameter.
+const itemKey = (it) => `${it.warehouse}:${it.id}`;
+const itemNav = (wh, id) => `#/item/${wh}/${id}`;
+const whQ = (it) => ({ warehouse: it.warehouse });
+
+// <option>-raderna för huvudkategori, grupperade per fordonstyp (Lastbil,
+// Trailer, Bil, Allmänt) i samma ordning som i skrivbordsprogrammet.
+function catOptions(selected) {
+  const m = App.meta || { main_categories: {}, vehicle_types: {} };
+  const keys = Object.keys(m.main_categories);
+  const types = Object.keys(m.vehicle_types || {});
+  const opt = (k) => `<option value="${k}" ${selected === k ? 'selected' : ''}>${esc(m.main_categories[k])}</option>`;
+  if (!types.length) return keys.map(opt).join('');
+  return types.map((ty) => `<optgroup label="${esc(m.vehicle_types[ty])}">${keys.filter((k) => k.charAt(0) === ty).map(opt).join('')}</optgroup>`).join('');
 }
 
 // Global click delegation for navigation
@@ -296,13 +284,14 @@ function installHint() {
 
 function itemRowHtml(item) {
   const shelf = (item.shelf_location || '').trim();
-  return `<button class="row-btn item-row" data-nav="#/item/${item.id}">
+  return `<button class="row-btn item-row" data-nav="${itemNav(item.warehouse, item.id)}">
     <div class="main">
       <div class="name">${esc(item.product_name)}</div>
       <div class="meta">
         ${item.article_number ? `<span class="artno">${esc(item.article_number)}</span>` : ''}
         ${item.vehicle_brand ? `<span>${esc(item.vehicle_brand)}</span>` : ''}
         ${shelf ? `<span class="shelf-tag">${esc(shelf)}</span>` : ''}
+        ${item.warehouse === 'legacy' ? `<span class="wh-tag">${esc(t('warehouse.legacy'))}</span>` : ''}
       </div>
     </div>
     <div class="qty ${item.quantity === 0 ? 'zero' : ''}">${item.quantity}${item.last_inventory_check === today() ? `<span class="chk">✓</span>` : ''}</div>
@@ -318,7 +307,7 @@ function txRowHtml(tx, showItem) {
     </div>
     <div style="text-align:right"><div class="delta ${cls}">${tx.qty_change > 0 ? '+' : ''}${tx.qty_change}</div><div class="small muted">${esc(shortDate(tx.created_at))}</div></div>`;
   return showItem
-    ? `<button class="row-btn tx" data-nav="#/item/${tx.item_id}">${inner}</button>`
+    ? `<button class="row-btn tx" data-nav="${itemNav(tx.warehouse, tx.item_id)}">${inner}</button>`
     : `<div class="row tx">${inner}</div>`;
 }
 
@@ -342,13 +331,12 @@ const InventoryScreen = {
 
   render() {
     const f = App.filters;
-    const filterActive = f.main_category || f.vehicle_brand || f.shelf_location;
+    const filterActive = f.main_category || f.vehicle_brand || f.shelf_location || f.in_stock;
     render(`<div class="screen">
       ${topbar(t('inventory.title'), { actions: `
         <button class="icon-btn ${filterActive ? 'badge' : ''}" id="inv-filter" aria-label="${esc(t('inventory.filter'))}">${ICONS.filter}</button>
         <button class="icon-btn" id="inv-add" aria-label="${esc(t('inventory.add'))}">${ICONS.plus}</button>` })}
       <div class="content">
-        ${warehouseSwitch()}
         <div class="search"><input id="inv-search" type="search" placeholder="${esc(t('inventory.searchPrompt'))}" value="${esc(f.search)}" autocapitalize="none" autocorrect="off"></div>
         <div id="inv-list"><div class="empty">${esc(t('loading'))}</div></div>
       </div>
@@ -362,7 +350,6 @@ const InventoryScreen = {
     };
     $('#inv-filter').onclick = () => this.openFilters();
     $('#inv-add').onclick = () => Editor.open(null, () => this.load());
-    bindWarehouseSwitch(() => this.render());
     this.load();
   },
 
@@ -370,7 +357,7 @@ const InventoryScreen = {
     if (!$('#inv-list')) return;
     try {
       const f = App.filters;
-      this.data = await API.get('/items', { search: f.search, main_category: f.main_category, vehicle_brand: f.vehicle_brand, shelf_location: f.shelf_location, sort: f.sort, desc: f.desc });
+      this.data = await API.get('/items', { search: f.search, main_category: f.main_category, vehicle_brand: f.vehicle_brand, shelf_location: f.shelf_location, in_stock: f.in_stock ? true : undefined, sort: f.sort, desc: f.desc });
       App.itemsCache = this.data.items;
       this.renderList();
     } catch (e) { toast(e.message, true); }
@@ -397,8 +384,14 @@ const InventoryScreen = {
         subs.get(it.sub_label).push(it);
       }
       const UNCAT = 'Okategoriserade';   // alltid sist, som i skrivbordsprogrammet
-      const mains = Array.from(tree.keys()).filter((k) => k !== UNCAT).sort();
+      // Fordonstyperna i skrivbordsprogrammets ordning (Lastbil, Trailer, Bil,
+      // Allmänt), med en rubrik per typ. Rubriken "L5. BROMSSYSTEM" börjar på typen.
+      const types = Object.keys((App.meta && App.meta.vehicle_types) || {});
+      const typeOf = (label) => (types.includes(label.charAt(0)) ? label.charAt(0) : '');
+      const rank = (label) => { const i = types.indexOf(label.charAt(0)); return i < 0 ? types.length : i; };
+      const mains = Array.from(tree.keys()).filter((k) => k !== UNCAT).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
       if (tree.has(UNCAT)) mains.push(UNCAT);
+      let shownType = null;
 
       const searching = !!App.filters.search.trim();
       this.groupKeys = [];
@@ -418,6 +411,12 @@ const InventoryScreen = {
         const mainKey = 'm:' + main;
         const mainOpen = searching || this.open.has(mainKey);
         const mainCount = Array.from(subs.values()).reduce((n, list) => n + list.length, 0);
+        const ty = main === UNCAT ? '' : typeOf(main);
+        if (ty && ty !== shownType) {
+          shownType = ty;
+          const inType = mains.filter((x) => x !== UNCAT && typeOf(x) === ty).reduce((n, x) => n + Array.from(tree.get(x).values()).reduce((a, l) => a + l.length, 0), 0);
+          html += `<div class="section-title type-title">${esc(App.meta.vehicle_types[ty])} <span class="muted">· ${inType}</span></div>`;
+        }
         html += toggle(mainKey, 'main', main, mainCount, mainOpen);
         if (!mainOpen) continue;
         for (const sub of Array.from(subs.keys()).sort()) {
@@ -457,7 +456,7 @@ const InventoryScreen = {
       <div class="content">
         <div class="card">
           <div class="field"><label>${esc(t('inventory.filter.category'))}</label>
-            <select id="f-cat"><option value="">${esc(t('all'))}</option>${cats.map((k) => `<option value="${k}" ${f.main_category === k ? 'selected' : ''}>${esc(m.main_categories[k])}</option>`).join('')}</select></div>
+            <select id="f-cat"><option value="">${esc(t('all'))}</option>${catOptions(f.main_category)}</select></div>
           <div class="field"><label>${esc(t('inventory.filter.brand'))}</label>
             <select id="f-brand"><option value="">${esc(t('all'))}</option>${m.vehicle_brands.map((b) => `<option ${f.vehicle_brand === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
           <div class="field"><label>${esc(t('inventory.filter.shelf'))}</label>
@@ -466,6 +465,7 @@ const InventoryScreen = {
         <div class="card">
           <div class="field"><label>${esc(t('inventory.sort'))}</label>
             <select id="f-sort">${sortOpts.map(([v, k]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${esc(t(k))}</option>`).join('')}</select></div>
+          <label class="field check"><span>${esc(t('inventory.filter.inStock'))}</span><input type="checkbox" id="f-instock" ${f.in_stock ? 'checked' : ''}></label>
           <label class="field check"><span>Z → A</span><input type="checkbox" id="f-desc" ${f.desc ? 'checked' : ''}></label>
           <label class="field check"><span>${esc(t('inventory.groupByCategory'))}</span><input type="checkbox" id="f-group" ${f.grouped ? 'checked' : ''}></label>
         </div>
@@ -473,11 +473,11 @@ const InventoryScreen = {
         <button class="btn ghost" id="f-clear">${esc(t('inventory.filter.clear'))}</button>
       </div>`);
     $('#f-apply', bg).onclick = () => {
-      Object.assign(App.filters, { main_category: $('#f-cat', bg).value, vehicle_brand: $('#f-brand', bg).value, shelf_location: $('#f-shelf', bg).value, sort: $('#f-sort', bg).value, desc: $('#f-desc', bg).checked, grouped: $('#f-group', bg).checked });
+      Object.assign(App.filters, { main_category: $('#f-cat', bg).value, vehicle_brand: $('#f-brand', bg).value, shelf_location: $('#f-shelf', bg).value, in_stock: $('#f-instock', bg).checked, sort: $('#f-sort', bg).value, desc: $('#f-desc', bg).checked, grouped: $('#f-group', bg).checked });
       closeModal(); this.render();
     };
     $('#f-clear', bg).onclick = () => {
-      Object.assign(App.filters, { main_category: '', vehicle_brand: '', shelf_location: '' });
+      Object.assign(App.filters, { main_category: '', vehicle_brand: '', shelf_location: '', in_stock: false });
       closeModal(); this.render();
     };
   },
@@ -488,11 +488,12 @@ const InventoryScreen = {
 const ItemScreen = {
   item: null, history: [], txs: [], lastTx: null, status: '', statusCls: '', qty: 1,
 
-  async render(id) {
+  async render(wh, id) {
+    this.wh = wh;
     this.lastTx = null; this.status = ''; this.qty = 1;
     render(`<div class="screen">${topbar('', { back: '#/inventory' })}<div class="content"><div class="empty">${esc(t('loading'))}</div></div>${tabbar('inventory')}</div>`);
     try {
-      this.item = await API.get('/items/' + id);
+      this.item = await API.get('/items/' + id, { warehouse: wh });
       await this.loadSide();
       this.draw();
     } catch (e) {
@@ -503,8 +504,8 @@ const ItemScreen = {
   async loadSide() {
     const id = this.item.id;
     [this.history, this.txs] = await Promise.all([
-      API.get(`/items/${id}/history`).catch(() => []),
-      API.get(`/items/${id}/transactions`, { limit: 50 }).catch(() => []),
+      API.get(`/items/${id}/history`, whQ(this.item)).catch(() => []),
+      API.get(`/items/${id}/transactions`, { limit: 50, ...whQ(this.item) }).catch(() => []),
     ]);
   },
 
@@ -537,6 +538,7 @@ const ItemScreen = {
           ${row(t('field.vehicleBrand'), it.vehicle_brand)}
           ${row(t('field.productBrand'), it.product_brand)}
           ${row(t('field.supplier'), it.supplier_name)}
+          ${row(t('field.warehouse'), it.warehouse_name)}
           ${row(t('field.orgArticleNo'), it.org_article_no, true)}
           ${row(t('field.oem'), it.oem, true)}
           ${row(t('field.barcode'), it.barcode, true)}
@@ -580,7 +582,7 @@ const ItemScreen = {
 
   async adjust(delta) {
     try {
-      const r = await API.post(`/items/${this.item.id}/adjust`, { delta, note: 'Scan' });
+      const r = await API.post(`/items/${this.item.id}/adjust`, { delta, note: 'Scan' }, whQ(this.item));
       this.item = r.item; this.lastTx = r.transaction; this.status = r.message; this.statusCls = 'ok';
       haptic(true); await this.loadSide(); this.draw();
     } catch (e) { this.status = e.message; this.statusCls = 'err'; this.lastTx = null; haptic(false); this.draw(); }
@@ -588,7 +590,7 @@ const ItemScreen = {
 
   async undo() {
     try {
-      const r = await API.post(`/transactions/${this.lastTx.id}/undo`);
+      const r = await API.post(`/transactions/${this.lastTx.id}/undo`, undefined, whQ(this.item));
       this.item = r.item; this.lastTx = null; this.status = r.message; this.statusCls = 'ok';
       await this.loadSide(); this.draw();
     } catch (e) { toast(e.message, true); }
@@ -596,14 +598,14 @@ const ItemScreen = {
 
   async markInventoried() {
     try {
-      this.item = await API.post(`/items/${this.item.id}/inventoried`, undefined, { day: today() });
+      this.item = await API.post(`/items/${this.item.id}/inventoried`, undefined, { day: today(), ...whQ(this.item) });
       await this.loadSide(); this.draw();
     } catch (e) { toast(e.message, true); }
   },
 
   async deleteHistory(hid) {
     if (!await confirmDialog(t('item.deleteHistoryEntry'), '', t('delete'))) return;
-    try { await API.del(`/history/${hid}`); await this.loadSide(); this.draw(); } catch (e) { toast(e.message, true); }
+    try { await API.del(`/history/${hid}`, whQ(this.item)); await this.loadSide(); this.draw(); } catch (e) { toast(e.message, true); }
   },
 
   menu() {
@@ -616,7 +618,7 @@ const ItemScreen = {
     $('#m-del', bg).onclick = async () => {
       closeModal();
       if (!await confirmDialog(t('item.delete.confirm'), `${this.item.product_name}\n${this.item.article_number || ''}`, t('delete'))) return;
-      try { await API.del(`/items/${this.item.id}`); toast(t('done')); location.hash = '#/inventory'; } catch (e) { toast(e.message, true); }
+      try { await API.del(`/items/${this.item.id}`, whQ(this.item)); toast(t('done')); location.hash = '#/inventory'; } catch (e) { toast(e.message, true); }
     };
   },
 };
@@ -666,7 +668,7 @@ const Editor = {
         <div class="section-title">${esc(t('editor.section.categories'))}</div>
         <div class="card">
           <div class="field"><label>${esc(t('field.mainCategory'))}</label>
-            <select id="e-cat"><option value="">${esc(t('none'))}</option>${cats.map((k) => `<option value="${k}" ${catKey === k ? 'selected' : ''}>${esc(m.main_categories[k])}</option>`).join('')}</select></div>
+            <select id="e-cat"><option value="">${esc(t('none'))}</option>${catOptions(catKey)}</select></div>
           <div class="field"><label>${esc(t('field.subCategory'))}</label><select id="e-sub"></select></div>
           <div class="field"><label>${esc(t('field.brandPrimary'))}</label><select id="e-bprimary"></select></div>
           <div class="field"><label>${esc(t('field.brandOther'))}</label><div class="chips" id="e-brands"></div></div>
@@ -759,7 +761,7 @@ const Editor = {
       if (costText && Number.isNaN(payload.unit_cost)) return info(I18N.lang === 'sv' ? 'Inköpspris måste vara ett nummer.' : 'Unit cost must be a number.');
       q('#e-save').disabled = true;
       try {
-        const saved = isNew ? await API.post('/items', payload) : await API.put(`/items/${item.id}`, payload);
+        const saved = isNew ? await API.post('/items', payload) : await API.put(`/items/${item.id}`, payload, whQ(item));
         closeModal(); toast(t('done')); onSaved(saved);
       } catch (e) {
         info(e.status === 409 && /ändrats/.test(e.message) ? t('editor.conflict') : e.message);
@@ -839,7 +841,6 @@ const ScanScreen = {
     render(`<div class="screen">
       ${topbar(t('scan.title'))}
       <div class="content">
-        ${warehouseSwitch()}
         <div class="scanner"><video playsinline muted></video><div class="frame"></div><div class="flash" id="sc-flash"></div>
           <div class="overlay" id="sc-msg">${esc(t('scan.starting'))}</div>
           <div class="toggle"><button id="sc-toggle">${esc(t('scan.stop'))}</button></div></div>
@@ -854,7 +855,6 @@ const ScanScreen = {
 
     $('#sc-go').onclick = () => { const v = $('#sc-manual').value.trim(); if (v) { $('#sc-manual').value = ''; this.handle(v); } };
     $('#sc-manual').onkeydown = (e) => { if (e.key === 'Enter') $('#sc-go').click(); };
-    bindWarehouseSwitch(() => { Scanner.stop(); this.render(); });
     $('#sc-toggle').onclick = () => { if (Scanner.active) { Scanner.stop(); $('#sc-toggle').textContent = t('scan.start'); $('#sc-msg').hidden = false; $('#sc-msg').textContent = t('scan.stop'); } else this.startCamera(); };
     this.startCamera();
   },
@@ -962,7 +962,6 @@ const CountScreen = {
     render(`<div class="screen">
       ${topbar(t('count.title'))}
       <div class="content">
-        ${warehouseSwitch()}
         <div class="card"><div class="row" style="flex-direction:column;align-items:flex-start;gap:6px">
           <b>${esc(t('count.title'))}</b><div class="muted small">${esc(t('count.intro'))}</div></div></div>
         <div class="section-title">${esc(t('count.scope'))}</div>
@@ -970,13 +969,12 @@ const CountScreen = {
           <div class="field"><label>${esc(t('inventory.filter.shelf'))}</label>
             <select id="ct-shelf"><option value="">${esc(t('count.scope.all'))}</option>${shelves.map((s) => `<option>${esc(s)}</option>`).join('')}</select></div>
           <div class="field"><label>${esc(t('inventory.filter.category'))}</label>
-            <select id="ct-cat"><option value="">${esc(t('all'))}</option>${cats.map((k) => `<option value="${k}">${esc(m.main_categories[k])}</option>`).join('')}</select></div>
+            <select id="ct-cat"><option value="">${esc(t('all'))}</option>${catOptions('')}</select></div>
         </div>
         <button class="btn primary big" id="ct-start">${ICONS.check}${esc(t('count.start'))}</button>
       </div>
       ${tabbar('count')}
     </div>`);
-    bindWarehouseSwitch(() => this.render());
     // Hyllistan bygger på senast laddade lagerlista - hämta den om den saknas.
     if (!App.itemsCache) API.get('/items').then((r) => { App.itemsCache = r.items; if (location.hash === '#/count' && !this.session()) this.renderStart(); }).catch(() => {});
     $('#ct-start').onclick = () => {
@@ -997,7 +995,7 @@ const CountScreen = {
 
   rowHtml(item, done) {
     const shelf = (item.shelf_location || '').trim();
-    return `<div class="count-row ${done ? 'done' : ''}" data-id="${item.id}">
+    return `<div class="count-row ${done ? 'done' : ''}" data-key="${itemKey(item)}">
       <button class="count-main" data-act="count">
         <div class="name">${esc(item.product_name)}</div>
         <div class="meta">
@@ -1053,7 +1051,7 @@ const CountScreen = {
     el.innerHTML = html;
 
     $$('.count-row', el).forEach((row) => {
-      const item = this.items.find((i) => i.id === Number(row.dataset.id));
+      const item = this.items.find((i) => itemKey(i) === row.dataset.key);
       $$('[data-act]', row).forEach((b) => b.onclick = () => (b.dataset.act === 'tick' ? this.tick(item, row) : this.openSheet(item)));
     });
     const tog = $('#ct-toggle-done', el); if (tog) tog.onclick = () => { this.showDone = !this.showDone; this.renderList(); };
@@ -1076,12 +1074,12 @@ const CountScreen = {
   async submit(item, counted, shelf) {
     const body = { counted, day: today() };
     if (shelf !== undefined) body.shelf_location = shelf;
-    const r = await API.post(`/items/${item.id}/count`, body);
+    const r = await API.post(`/items/${item.id}/count`, body, whQ(item));
     Object.assign(item, r.item);
     const sess = this.session();
     if (sess) {
-      sess.diffs = (sess.diffs || []).filter((d) => d.id !== item.id);
-      if (r.delta !== 0) sess.diffs.push({ id: item.id, name: item.product_name, before: r.qty_before, after: counted });
+      sess.diffs = (sess.diffs || []).filter((d) => d.id !== itemKey(item));
+      if (r.delta !== 0) sess.diffs.push({ id: itemKey(item), name: item.product_name, before: r.qty_before, after: counted });
       this.saveSession(sess);
     }
     if (r.delta !== 0) toast(t('count.diff', r.qty_before, counted, (r.delta > 0 ? '+' : '') + r.delta));
@@ -1137,7 +1135,9 @@ const CountScreen = {
   async scanned(code) {
     const sess = this.session(); if (!sess) return;
     const c = code.trim().toUpperCase();
-    let item = (this.items || []).find((i) => (i.barcode || '').trim().toUpperCase() === c);
+    // Samma streckkod kan finnas i båda lagren: ta först den som inte är räknad än.
+    const same = (this.items || []).filter((i) => (i.barcode || '').trim().toUpperCase() === c);
+    let item = same.find((i) => !this.isDone(i, sess)) || same[0];
     if (!item) {
       try { await API.get('/items/by-barcode/' + encodeURIComponent(c)); toast(t('count.scanNotInList'), true); }
       catch { toast(t('count.barcodeMissing'), true); }
@@ -1191,7 +1191,6 @@ const MoreScreen = {
     render(`<div class="screen">
       ${topbar(t('more.title'))}
       <div class="content">
-        ${warehouseSwitch()}
         <div class="card">
           <button class="row-btn" data-nav="#/more/transactions"><span class="label">${esc(t('more.transactions'))}</span><span class="chev">${ICONS.chev}</span></button>
           <button class="row-btn" data-nav="#/more/duplicates"><span class="label">${esc(t('more.duplicates'))}</span><span class="chev">${ICONS.chev}</span></button>
@@ -1212,7 +1211,6 @@ const MoreScreen = {
       ${tabbar('more')}
     </div>`);
     $$('[data-lang]').forEach((b) => b.onclick = () => { I18N.set(b.dataset.lang); this.render(); });
-    bindWarehouseSwitch(() => this.render());
     $('#mo-logout').onclick = async () => { if (await confirmDialog(t('logout.confirm'), '', t('logout'))) App.logout(); };
   },
 };
@@ -1234,8 +1232,8 @@ const DuplicatesScreen = {
       const d = await API.get('/duplicates');
       const group = (title, list) => list.length ? `<div class="section-title">${esc(title)}</div><div class="card">${list.map((g) => `
         <div class="row" style="flex-direction:column;align-items:stretch;gap:6px">
-          <div style="display:flex;justify-content:space-between"><span style="font-family:var(--mono)">${esc(g.value)}</span><span class="small muted">${esc(t('dup.count', g.count))}</span></div>
-          <div class="chips">${g.ids.map((id) => `<button class="chip" data-nav="#/item/${id}">#${id}</button>`).join('')}</div>
+          <div style="display:flex;justify-content:space-between"><span style="font-family:var(--mono)">${esc(g.value)}</span><span class="small muted">${esc(g.warehouse_name || '')} · ${esc(t('dup.count', g.count))}</span></div>
+          <div class="chips">${g.ids.map((id) => `<button class="chip" data-nav="${itemNav(g.warehouse, id)}">#${id}</button>`).join('')}</div>
         </div>`).join('')}</div>` : '';
       const html = group(t('dup.orgArticleNo'), d.org_article_no) + group(t('dup.articleNumber'), d.article_number) + group(t('dup.barcode'), d.barcode);
       $('#dup').innerHTML = html || `<div class="empty">${esc(t('dup.none'))}</div>`;
@@ -1248,7 +1246,7 @@ const ExportScreen = {
     const m = App.meta || { main_categories: {}, vehicle_brands: [], column_definitions: [] };
     const f = App.filters;
     const cols = m.column_definitions.map((c) => c[0]);
-    const colLabel = { shelf_location: 'field.shelf', subcategory: 'field.subCategory', article_number: 'field.articleNumber', vehicle_brand: 'field.vehicleBrand', product_brand: 'field.productBrand', supplier_name: 'field.supplier', org_article_no: 'field.orgArticleNo', oem: 'field.oem', barcode: 'field.barcode', quantity: 'field.quantity', unit_cost: 'field.unitCost', currency: 'field.currency', last_inventory_check: 'field.lastInventoried' };
+    const colLabel = { shelf_location: 'field.shelf', subcategory: 'field.subCategory', article_number: 'field.articleNumber', vehicle_brand: 'field.vehicleBrand', product_brand: 'field.productBrand', supplier_name: 'field.supplier', warehouse_name: 'field.warehouse', org_article_no: 'field.orgArticleNo', oem: 'field.oem', barcode: 'field.barcode', quantity: 'field.quantity', unit_cost: 'field.unitCost', currency: 'field.currency', last_inventory_check: 'field.lastInventoried' };
     const cats = Object.keys(m.main_categories);
     render(`<div class="screen">
       ${topbar(t('export.title'), { back: '#/more' })}
@@ -1260,7 +1258,7 @@ const ExportScreen = {
         <div class="section-title">${esc(t('export.scope'))}</div>
         <div class="card">
           <div class="field"><label>${esc(t('search'))}</label><input id="x-search" value="${esc(f.search)}"></div>
-          <div class="field"><label>${esc(t('inventory.filter.category'))}</label><select id="x-cat"><option value="">${esc(t('all'))}</option>${cats.map((k) => `<option value="${k}" ${f.main_category === k ? 'selected' : ''}>${esc(m.main_categories[k])}</option>`).join('')}</select></div>
+          <div class="field"><label>${esc(t('inventory.filter.category'))}</label><select id="x-cat"><option value="">${esc(t('all'))}</option>${catOptions(f.main_category)}</select></div>
           <div class="field"><label>${esc(t('inventory.filter.brand'))}</label><select id="x-brand"><option value="">${esc(t('all'))}</option>${m.vehicle_brands.map((b) => `<option ${f.vehicle_brand === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
         </div>
         <div class="section-title">${esc(t('export.columns'))}</div>
@@ -1290,6 +1288,7 @@ const ExportScreen = {
       search: $('#x-search').value.trim() || null,
       main_category: $('#x-cat').value || null,
       vehicle_brand: $('#x-brand').value || null,
+      in_stock: !!App.filters.in_stock,
       grouped: $('#x-grouped').checked, landscape: $('#x-land').checked,
       page_break_per_main: $('#x-break').checked, include_summary: $('#x-sum').checked,
     };

@@ -81,6 +81,8 @@ COLUMN_DEFINITIONS = [
     ("unit_cost", "Inköpspris", 80, "e"),
     ("currency", "Valuta", 60, "center"),
     ("last_inventory_check", "Senast inventerad", 110, "center"),
+    # Vilket lager artikeln ligger i (Lager / Gamla lagret).
+    ("warehouse_name", "Lager", 100, "w"),
 ]
 ALL_COLUMN_KEYS = [key for key, *_ in COLUMN_DEFINITIONS]
 COLUMN_BY_KEY = {key: (key, label, width, anchor) for key, label, width, anchor in COLUMN_DEFINITIONS}

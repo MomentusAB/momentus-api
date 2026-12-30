@@ -22,6 +22,8 @@ const STRINGS = {
   "warehouse.lager": ["Lager", "Inventory"],
   "warehouse.legacy": ["Gamla lagret", "Old inventory"],
   "field.supplier": ["Leverantör", "Supplier"],
+  "field.warehouse": ["Lager", "Warehouse"],
+  "inventory.filter.inStock": ["Dölj saldo 0", "Hide zero stock"],
   "tab.inventory": ["Lager", "Inventory"],
   "tab.scan": ["Scanna", "Scan"],
   "tab.articleNumbers": ["Artikelnr", "Article no."],

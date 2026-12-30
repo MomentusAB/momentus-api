@@ -71,6 +71,9 @@ class ItemOut(BaseModel):
     main_label: str = ""
     sub_label: str = ""
     subcategory: str = ""
+    # Lagret artikeln ligger i: "lager" eller "legacy" (+ namnet som visas)
+    warehouse: str = ""
+    warehouse_name: str = ""
     # Kategorin som gäller (ur artikelnumret, annars den sparade), t.ex. "L5" + "01"
     category_k: str = ""
     category_uu: str = ""
@@ -153,6 +156,7 @@ class TransactionOut(BaseModel):
     created_at: datetime
     product_name: Optional[str] = None
     article_number: Optional[str] = None
+    warehouse: str = ""              # lagret transaktionen hör till
 
 
 class ScanResponse(BaseModel):
@@ -208,6 +212,8 @@ class DuplicateGroup(BaseModel):
     value: str
     count: int
     ids: list[int]
+    warehouse: str = ""
+    warehouse_name: str = ""
 
 
 class DuplicatesResponse(BaseModel):
@@ -238,6 +244,7 @@ class ExportRequest(BaseModel):
     vehicle_brand: Optional[str] = None
     shelf_location: Optional[str] = None
     item_ids: Optional[list[int]] = None     # exportera bara dessa
+    in_stock: bool = False                    # "Dölj saldo 0"
     grouped: bool = True
     landscape: bool = True
     page_break_per_main: bool = False

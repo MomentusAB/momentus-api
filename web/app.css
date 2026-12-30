@@ -235,3 +235,7 @@ body.modal-open { overflow: hidden; }
   .modal-bg { align-items: center; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Lagret artikeln ligger i (visas bara för Gamla lagret) och rubriken per fordonstyp */
+.wh-tag { display: inline-block; font-size: 11px; color: var(--ink-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; }
+.type-title { margin-top: 14px; font-size: 12px; letter-spacing: 0.06em; }

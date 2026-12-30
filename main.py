@@ -93,11 +93,11 @@ def get_conn(request: Request):
 def get_warehouse(
     warehouse: Optional[str] = Query(
         default=None,
-        description='Vilket lager anropet gäller: "lager" (nya) eller "legacy" (gamla). Utelämnat = gamla.',
+        description='Vilket lager anropet gäller: "lager" (nya), "legacy" (gamla) eller "all" (båda, för listor). Utelämnat = gamla.',
     ),
 ):
     key = warehouse or services.DEFAULT_WAREHOUSE
-    if key not in db.WAREHOUSES:
+    if key != services.ALL_WAREHOUSES and key not in db.WAREHOUSES:
         raise HTTPException(status_code=400, detail="Okänt lager.")
     return key
 
@@ -159,13 +159,14 @@ def list_items(
     shelf_location: Optional[str] = None,
     sort: str = "product_name",
     desc: bool = False,
+    in_stock: bool = False,
     wh=Depends(get_warehouse),
     user=Depends(auth.current_user),
     conn=Depends(get_conn),
 ):
     items, summary = services.list_items(
         conn, search=search, main_category=main_category, vehicle_brand=vehicle_brand,
-        shelf_location=shelf_location, sort=sort, descending=desc, warehouse=wh,
+        shelf_location=shelf_location, sort=sort, descending=desc, warehouse=wh, in_stock=in_stock,
     )
     return {"items": items, "summary": summary}
 
