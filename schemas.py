@@ -231,6 +231,20 @@ class CountSessionResponse(BaseModel):
     session: Optional[CountSession] = None
 
 
+class CountChange(BaseModel):
+    warehouse: str
+    id: int
+    quantity: int = 0
+    shelf_location: Optional[str] = None
+    last_inventory_check: Optional[date] = None
+
+
+class CountChanges(BaseModel):
+    session_id: Optional[int] = None     # inventeringen som pågår, eller None
+    now: datetime                        # skickas tillbaka som "since" nästa gång
+    items: list[CountChange] = []
+
+
 class CountSessionStart(BaseModel):
     start_date: Optional[date] = None
     shelf: str = ""

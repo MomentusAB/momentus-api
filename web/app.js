@@ -3,7 +3,7 @@
 
 'use strict';
 
-const APP_VERSION = '2026-12-30d';   // visas på inloggningssidan och under Mer
+const APP_VERSION = '2026-12-30e';   // visas på inloggningssidan och under Mer
 
 // ---------------------------------------------------------------- helpers
 
@@ -976,15 +976,31 @@ const CountScreen = {
     return this.sess;
   },
 
-  /** Uppdaterar listan med det som räknats på andra telefoner. Körs med
-      jämna mellanrum och när appen tas fram igen. */
+  /** Hämtar det som räknats på andra telefoner. Körs var femte sekund medan
+      Inventera visas, och när appen tas fram igen. Svaret är litet: bara de
+      artiklar som ändrats sedan förra gången, inte hela listan. */
+  since: null,
+  polling: false,
   async refresh() {
-    if (location.hash !== '#/count' || this.busy || $('.modal-bg') || !API.token) return;
-    const had = this.sess ? this.sess.id : null;
-    try { await this.sync(); } catch { return; }
-    if (location.hash !== '#/count' || $('.modal-bg')) return;
-    if ((this.sess ? this.sess.id : null) !== had) { this.items = null; this.draw(); return; }   // startad eller avslutad på en annan telefon
-    if (this.sess) this.load();
+    if (location.hash !== '#/count' || document.hidden || this.busy || this.polling || $('.modal-bg') || !API.token) return;
+    this.polling = true;
+    try {
+      const r = await API.get('/count-session/changes', { since: this.since });
+      if (location.hash !== '#/count' || $('.modal-bg')) return;
+      if (r.session_id !== (this.sess ? this.sess.id : null)) { this.items = null; this.render(); return; }   // startad eller avslutad på en annan telefon
+      this.since = r.now;
+      if (!this.sess || !this.items || this.busy) return;
+      let changed = false;
+      for (const c of r.items) {
+        const item = this.items.find((i) => i.id === c.id && i.warehouse === c.warehouse);
+        if (!item) continue;
+        if (item.quantity !== c.quantity || item.last_inventory_check !== c.last_inventory_check || (item.shelf_location || '') !== (c.shelf_location || '')) {
+          Object.assign(item, { quantity: c.quantity, last_inventory_check: c.last_inventory_check, shelf_location: c.shelf_location });
+          changed = true;
+        }
+      }
+      if (changed) this.renderList();
+    } catch { /* tappad uppkoppling - nästa försök om några sekunder */ } finally { this.polling = false; }
   },
 
   isDone(item, sess) { return !!item.last_inventory_check && item.last_inventory_check >= sess.startDate; },
@@ -1067,6 +1083,8 @@ const CountScreen = {
   async load() {
     const sess = this.session(); if (!sess || !$('#ct-list')) return;
     try {
+      // Tidpunkten som de täta uppdateringarna räknar från (se refresh).
+      this.since = (await API.get('/count-session/changes')).now;
       const r = await API.get('/items', { main_category: sess.main_category, shelf_location: sess.shelf, sort: 'shelf_location' });
       this.items = r.items;
       this.renderList();
@@ -1270,7 +1288,7 @@ const CountScreen = {
 };
 
 // Håll inventeringslistan aktuell när flera räknar samtidigt.
-setInterval(() => CountScreen.refresh(), 30000);
+setInterval(() => CountScreen.refresh(), 5000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) CountScreen.refresh(); });
 
 // ---------------------------------------------------------------- more

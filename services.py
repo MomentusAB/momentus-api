@@ -1027,6 +1027,31 @@ def get_count_session(conn):
         return _count_session_out(conn, cur.fetchone())
 
 
+def count_changes(conn, since: datetime = None):
+    """Det som ändrats sedan "since" - ett litet svar som appen kan hämta
+    ofta medan flera räknar samtidigt: vilken inventering som pågår, och
+    antal / hylla / inventeringsdatum för de artiklar som ändrats.
+    "now" skickas tillbaka som since i nästa anrop."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT CURRENT_TIMESTAMP::timestamp AS now")
+        now = cur.fetchone()["now"]
+        cur.execute("SELECT id FROM inventering WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1")
+        row = cur.fetchone()
+        items = []
+        if since is not None:
+            for key, cfg in db.WAREHOUSES.items():
+                cur.execute(
+                    f"""
+                    SELECT id, quantity, shelf_location, last_inventory_check
+                    FROM {cfg["items"]}
+                    WHERE updated_at > %s::timestamp - INTERVAL '3 seconds'
+                    """,
+                    (since,),
+                )
+                items += [dict(r, warehouse=key) for r in cur.fetchall()]
+    return {"session_id": row["id"] if row else None, "now": now, "items": items}
+
+
 def start_count_session(conn, user, start_date: date = None, shelf: str = "", main_category: str = "",
                         resumed: bool = False):
     """Startar en inventering. Pågår det redan en returneras den i stället -

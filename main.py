@@ -15,7 +15,7 @@ Mobilappen (PWA):                         http://localhost:8000/
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
@@ -324,6 +324,11 @@ def delete_view(name: str, user=Depends(auth.current_user), conn=Depends(get_con
 @api.get("/count-session", response_model=schemas.CountSessionResponse, tags=["inventering"])
 def get_count_session(user=Depends(auth.current_user), conn=Depends(get_conn)):
     return {"session": services.get_count_session(conn)}
+
+
+@api.get("/count-session/changes", response_model=schemas.CountChanges, tags=["inventering"])
+def count_changes(since: Optional[datetime] = None, user=Depends(auth.current_user), conn=Depends(get_conn)):
+    return services.count_changes(conn, since)
 
 
 @api.post("/count-session", response_model=schemas.CountSessionResponse, tags=["inventering"])
