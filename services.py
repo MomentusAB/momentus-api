@@ -25,9 +25,13 @@ from constants import (
     CURRENCIES,
     FIELD_LABELS,
     ITEM_COLUMNS,
+    ALL_VEHICLE_BRANDS,
     MAIN_CATEGORIES,
+    MAIN_LABEL_TO_KEY,
     VEHICLE_BRAND_TO_CODE,
     VEHICLE_BRANDS,
+    VEHICLE_TYPES,
+    vehicle_brands_for_type,
 )
 
 
@@ -65,7 +69,13 @@ def get_meta(conn):
         subs = [{"k": str(r["k"]), "uu": str(r["uu"]), "name": r["name"]} for r in cur.fetchall()]
     return {
         "main_categories": MAIN_CATEGORIES,
-        "vehicle_brands": VEHICLE_BRANDS,
+        "vehicle_types": VEHICLE_TYPES,
+        # Alla märken (filtren) och märkena per fordonstyp (editorn).
+        "vehicle_brands": ALL_VEHICLE_BRANDS,
+        "vehicle_brands_by_type": {
+            letter: list(vehicle_brands_for_type(letter)) for letter in [""] + list(VEHICLE_TYPES)
+        },
+        "product_brands": known_product_brands(conn),
         "vehicle_brand_codes": VEHICLE_BRAND_TO_CODE,
         "currencies": CURRENCIES,
         "sub_categories": subs,
@@ -93,26 +103,38 @@ def load_subcategory_map(conn):
 # ---------------------------------------------------------------- gruppering (som listan i Lager)
 
 def parse_article_number(article_number, prefix=""):
+    """(huvudkategorinyckel, underkategori) ur ett artikelnummer, annars
+    (None, None). Nyckeln är alltid i dagens form ("L5", "T2", "B0", "A1"):
+    gamla nummer som "5-01-…" och "M5-01-…" räknas som Lastbil, precis som i
+    skrivbordsprogrammet (normalize_category_key i db.py)."""
     if not article_number:
         return None, None
     parts = article_number.split("-")
     if len(parts) < 4:
         return None, None
-    k = parts[0].strip()
+    k = db.normalize_category_key(parts[0])
     uu = parts[1].strip()
-    # Nya lagret: M5-02-SMP-000001 - bokstaven framför huvudkategorin hör
-    # inte till kategorin.
-    if prefix and k.upper().startswith(prefix.upper()):
-        k = k[len(prefix):]
-    if not k.isdigit() or not uu.isdigit():
+    if k is None or not uu.isdigit():
         return None, None
     return k, uu
 
 
+def category_for_row(row):
+    """Kategorin läses ur artikelnumret; saknar artikeln nummer används den
+    som är sparad på artikeln. (None, None) om ingen finns."""
+    k, uu = parse_article_number((row.get("article_number") or "").strip())
+    if k is not None and uu is not None:
+        return k, uu
+    k = db.normalize_category_key(row.get("category_k") or "")
+    uu = (row.get("category_uu") or "").strip()
+    if k is not None and uu.isdigit():
+        return k, uu
+    return None, None
+
+
 def group_labels_for_row(row, subcat_map, prefix=""):
     """(huvudrubrik, underrubrik, underkategorinamn) - samma som ui_lager."""
-    article_number = (row.get("article_number") or "").strip()
-    k, uu = parse_article_number(article_number, prefix)
+    k, uu = category_for_row(row)
 
     if k is not None and uu is not None:
         main_label = MAIN_CATEGORIES.get(k, f"{k}. OKÄND HUVUDKATEGORI")
@@ -121,8 +143,40 @@ def group_labels_for_row(row, subcat_map, prefix=""):
         sub_label = f"{code} {name}" if name else code
         return main_label, sub_label, name or ""
 
-    fallback_main = (row.get("main_category") or "").strip()
+    fallback_main = db.normalize_main_category_label(row.get("main_category") or "")
     return "Okategoriserade", fallback_main if fallback_main else "Ingen huvudkategori", ""
+
+
+def supplier_code_for(article_number, saved_code) -> str:
+    """Leverantörskoden för en artikel: den i artikelnumret (L5-01-SMP-000001
+    -> SMP) om det är en känd leverantör, annars den som är sparad."""
+    known = {code for code, _name in db.ARTICLE_NUMBER_SUPPLIERS}
+    parts = (article_number or "").split("-")
+    if len(parts) >= 4 and parts[2].strip().upper() in known:
+        return parts[2].strip().upper()
+    saved_code = (saved_code or "").strip().upper()
+    return saved_code if saved_code in known else ""
+
+
+def known_product_brands(conn):
+    """Alla "Märke Produkt" som finns på artiklarna i båda lagren, i
+    bokstavsordning. Används som förslag i editorn."""
+    brands = {}
+    try:
+        with conn.cursor(row_factory=dict_row) as cur:
+            for cfg in db.WAREHOUSES.values():
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT product_brand FROM {cfg["items"]}
+                    WHERE product_brand IS NOT NULL AND TRIM(product_brand) <> ''
+                    """
+                )
+                for row in cur.fetchall():
+                    name = (row["product_brand"] or "").strip()
+                    brands.setdefault(name.upper(), name)
+    except Exception:
+        return []
+    return [brands[key] for key in sorted(brands)]
 
 
 def _decorate(row, subcat_map, cfg):
@@ -133,6 +187,27 @@ def _decorate(row, subcat_map, cfg):
     item["main_label"] = main_label
     item["sub_label"] = sub_label
     item["subcategory"] = sub_name
+
+    # Kategorin som gäller (ur artikelnumret, annars den sparade). Saknas
+    # båda används huvudkategorin som står på artikeln.
+    k, uu = category_for_row(item)
+    if k is None:
+        k = MAIN_LABEL_TO_KEY.get(db.normalize_main_category_label(item.get("main_category") or ""), "")
+    item["category_k"] = k or ""
+    item["category_uu"] = uu or ""
+
+    code = supplier_code_for(item.get("article_number"), item.get("supplier_code"))
+    item["supplier_code"] = code
+    item["supplier_name"] = dict(db.ARTICLE_NUMBER_SUPPLIERS).get(code, "")
+
+    # Märke och OE uppdelade som i artikelfönstret: det primära för sig och
+    # resten under "kan även passa".
+    primary, other = db.dela_marken(item.get("vehicle_brand") or "", item.get("vehicle_brand_primary"))
+    item["vehicle_brand_primary"] = primary
+    item["vehicle_brand_other"] = other
+    oe_primary, oe_other = db.dela_oe(item.get("oem") or "", item.get("oem_primary"))
+    item["oem_primary"] = oe_primary
+    item["oem_other"] = oe_other
     return item
 
 
@@ -166,6 +241,7 @@ def _matches_search(item, search_text):
         for key in (
             "product_name", "main_category", "vehicle_brand", "product_brand",
             "barcode", "org_article_no", "oem", "article_number", "shelf_location",
+            "supplier_name",
         )
     ).lower()
     return search_text in haystack
@@ -179,7 +255,8 @@ def list_items(conn, search=None, main_category=None, vehicle_brand=None,
                warehouse=None):
     items_t, hist_t, tx_t, cfg = _tables(warehouse)
     with conn.cursor(row_factory=dict_row) as cur:
-        cur.execute(f"SELECT {ITEM_COLUMNS} FROM {items_t}")
+        # Arkiverade artiklar visas bara i Arkiv i skrivbordsprogrammet.
+        cur.execute(f"SELECT {ITEM_COLUMNS} FROM {items_t} WHERE NOT archived")
         rows = cur.fetchall()
 
     subcat_map = load_subcategory_map(conn)
@@ -189,10 +266,14 @@ def list_items(conn, search=None, main_category=None, vehicle_brand=None,
     if search_text:
         items = [i for i in items if _matches_search(i, search_text)]
     if main_category:
-        # Accepterar både "0" och "0. MOTOR"
+        # Accepterar nyckeln ("L5", eller gamla "5") och hela etiketten.
         key = main_category.strip()
-        label = MAIN_CATEGORIES.get(key, key)
-        items = [i for i in items if i["main_label"] == label or (i.get("main_category") or "") == label]
+        label = MAIN_CATEGORIES.get(db.normalize_category_key(key) or key) or db.normalize_main_category_label(key)
+        items = [
+            i for i in items
+            if i["main_label"] == label
+            or db.normalize_main_category_label(i.get("main_category") or "") == label
+        ]
     if vehicle_brand:
         vb = vehicle_brand.strip().upper()
         items = [i for i in items if vb in [b.strip().upper() for b in (i.get("vehicle_brand") or "").split("/")]]
@@ -240,6 +321,7 @@ def find_by_barcode(conn, barcode: str, warehouse=None):
             SELECT {ITEM_COLUMNS}
             FROM {items_t}
             WHERE UPPER(TRIM(barcode)) = UPPER(%s)
+              AND NOT archived
             """,
             (barcode,),
         )
@@ -253,7 +335,31 @@ def find_by_barcode(conn, barcode: str, warehouse=None):
 
 # ---------------------------------------------------------------- artiklar: skriva
 
-def _clean_item_input(data: dict):
+# Version av editorn i appen. En äldre app (utan versionsnummer) kände inte
+# till dagens kategorier, leverantörer och uppdelade märken, och skulle skriva
+# över dem med tomma eller fel värden - därför får den inte spara artiklar.
+EDITOR_VERSION = 2
+
+# Kolumnerna som editorn sparar, i den ordning de skrivs.
+SAVE_COLUMNS = [
+    "product_name", "main_category", "vehicle_brand", "product_brand", "barcode",
+    "org_article_no", "oem", "quantity", "unit_cost", "currency", "article_number",
+    "shelf_location", "last_inventory_check", "category_k", "category_uu",
+    "supplier_code", "vehicle_brand_primary", "oem_primary",
+]
+
+
+def _clean_item_input(data: dict, old: dict = None):
+    """Kontrollerar det editorn skickar och gör om det till kolumnvärden,
+    med samma regler som Spara i skrivbordsprogrammets artikelfönster.
+    old = artikeln som den står i databasen (None för en ny artikel)."""
+    if int(data.get("editor_version") or 0) < EDITOR_VERSION:
+        raise AppError(
+            "Appen behöver uppdateras innan artiklar kan sparas. "
+            "Stäng appen helt och öppna den igen.",
+            409,
+        )
+
     product_name = (data.get("product_name") or "").strip()
     if not product_name:
         raise AppError("Produktnamn måste fyllas i.")
@@ -262,13 +368,43 @@ def _clean_item_input(data: dict):
     if currency not in CURRENCIES:
         raise AppError("Ogiltig valuta.")
 
+    # Huvudkategori: nyckeln ("L5") eller hela etiketten. Gamla etiketter
+    # ("5. BROMSSYSTEM") sparas som dagens ("L5. BROMSSYSTEM").
     main_category = (data.get("main_category") or "").strip()
-    if main_category and main_category not in MAIN_CATEGORIES.values():
-        # Tillåt att appen skickar nyckeln "0" i stället för hela etiketten.
-        if main_category in MAIN_CATEGORIES:
-            main_category = MAIN_CATEGORIES[main_category]
-        else:
+    if main_category in MAIN_CATEGORIES:
+        main_category = MAIN_CATEGORIES[main_category]
+    else:
+        main_category = db.normalize_main_category_label(main_category)
+        if main_category and main_category not in MAIN_LABEL_TO_KEY:
             raise AppError("Ogiltig huvudkategori.")
+    # Kategorin sparas på artikeln, så att den finns kvar även utan artikelnummer.
+    category_k = MAIN_LABEL_TO_KEY.get(main_category, "")
+    category_uu = (data.get("category_uu") or "").strip()
+    if category_uu:
+        if not category_uu.isdigit():
+            raise AppError("Ogiltig underkategori.")
+        category_uu = f"{int(category_uu):02d}"
+    if not category_k:
+        category_uu = ""
+
+    supplier_code = (data.get("supplier_code") or "").strip().upper()
+    if supplier_code and supplier_code not in {code for code, _name in db.ARTICLE_NUMBER_SUPPLIERS}:
+        raise AppError("Ogiltig leverantör.")
+
+    # "Märke" och "OEM" sparas med allt i ett fält (det primära först); det
+    # primära sparas dessutom för sig. None = artikeln är inte uppdelad än.
+    old_brand_primary = old.get("vehicle_brand_primary") if old else None
+    old_oem_primary = old.get("oem_primary") if old else None
+    brand_primary = (data.get("vehicle_brand_primary") or "").strip().upper()
+    vehicle_brand = db.sla_ihop_marken(brand_primary, (data.get("vehicle_brand_other") or "").upper())
+    if vehicle_brand == "UNIVERSAL":
+        brand_primary = "UNIVERSAL"
+    if not brand_primary and old_brand_primary is None:
+        brand_primary = None
+    oem_primary = (data.get("oem_primary") or "").strip()
+    oem = db.sla_ihop_oe(oem_primary, data.get("oem_other") or "")
+    if not oem and old_oem_primary is None:
+        oem_primary = None
 
     try:
         quantity = int(data.get("quantity") or 0)
@@ -298,18 +434,32 @@ def _clean_item_input(data: dict):
     return {
         "product_name": product_name,
         "main_category": main_category,
-        "vehicle_brand": (data.get("vehicle_brand") or "").strip(),
+        "vehicle_brand": vehicle_brand,
         "product_brand": (data.get("product_brand") or "").strip(),
         "barcode": (data.get("barcode") or "").strip().upper(),
         "org_article_no": (data.get("org_article_no") or "").strip(),
-        "oem": (data.get("oem") or "").strip(),
+        "oem": oem,
         "quantity": quantity,
         "unit_cost": unit_cost,
         "currency": currency,
         "article_number": (data.get("article_number") or "").strip(),
         "shelf_location": (data.get("shelf_location") or "").strip(),
         "last_inventory_check": lic,
+        "category_k": category_k,
+        "category_uu": category_uu,
+        "supplier_code": supplier_code,
+        "vehicle_brand_primary": brand_primary,
+        "oem_primary": oem_primary,
     }
+
+
+def _komplettera_oe(conn, warehouse, item_id):
+    """Ny eller ändrad Maurelli-artikel: lägg till de OE-nummer ur katalogen
+    som saknas (som skrivbordsprogrammet gör efter Spara). Hoppas över vid fel."""
+    try:
+        db.komplettera_oe_fran_katalog(conn, warehouse or DEFAULT_WAREHOUSE, item_id=item_id)
+    except Exception:
+        pass
 
 
 def _check_org_article_no_free(conn, org_article_no, exclude_id=None, warehouse=None):
@@ -372,18 +522,11 @@ def create_item(conn, data: dict, warehouse=None):
                 cur.execute(
                     f"""
                     INSERT INTO {items_t}
-                    (product_name, main_category, vehicle_brand, product_brand, barcode,
-                     org_article_no, oem, quantity, unit_cost, currency, article_number,
-                     shelf_location, last_inventory_check, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    ({", ".join(SAVE_COLUMNS)}, updated_at)
+                    VALUES ({", ".join(["%s"] * len(SAVE_COLUMNS))}, CURRENT_TIMESTAMP)
                     RETURNING id
                     """,
-                    (
-                        values["product_name"], values["main_category"], values["vehicle_brand"],
-                        values["product_brand"], values["barcode"], values["org_article_no"],
-                        values["oem"], values["quantity"], values["unit_cost"], values["currency"],
-                        values["article_number"], values["shelf_location"], values["last_inventory_check"],
-                    ),
+                    tuple(values[c] for c in SAVE_COLUMNS),
                 )
                 new_id = cur.fetchone()["id"]
             db.log_item_changes(conn, new_id, [("Artikel", "", "Skapad")], table=hist_t)
@@ -392,19 +535,20 @@ def create_item(conn, data: dict, warehouse=None):
     except psycopg.errors.CheckViolation:
         raise AppError("Ogiltig huvudkategori.")
 
+    _komplettera_oe(conn, warehouse, new_id)
     return get_item(conn, new_id, warehouse)
 
 
 def update_item(conn, item_id: int, data: dict, expected_updated_at=None, warehouse=None):
     items_t, hist_t, tx_t, cfg = _tables(warehouse)
-    values = _clean_item_input(data)
-    _check_org_article_no_free(conn, values["org_article_no"], exclude_id=item_id, warehouse=warehouse)
-
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(f"SELECT {ITEM_COLUMNS} FROM {items_t} WHERE id = %s", (item_id,))
         old = cur.fetchone()
     if not old:
         raise AppError("Artikeln kunde inte hittas.", 404)
+
+    values = _clean_item_input(data, old)
+    _check_org_article_no_free(conn, values["org_article_no"], exclude_id=item_id, warehouse=warehouse)
 
     # Om appen inte skickar expected_updated_at används det värde vi just läste
     # - då skyddar vi i alla fall mot ändringar under själva sparandet.
@@ -412,7 +556,14 @@ def update_item(conn, item_id: int, data: dict, expected_updated_at=None, wareho
     if lock_ts is not None and getattr(lock_ts, "tzinfo", None) is not None:
         lock_ts = lock_ts.replace(tzinfo=None)
 
-    changes = _history_changes(old, values)
+    # De två "primärt"-fälten och leverantören jämförs mot det som visades
+    # när artikeln öppnades, så att en artikel som inte var uppdelad inte får
+    # en historikrad bara för att den sparas.
+    shown = dict(old)
+    shown["vehicle_brand_primary"] = db.dela_marken(old.get("vehicle_brand") or "", old.get("vehicle_brand_primary"))[0]
+    shown["oem_primary"] = db.dela_oe(old.get("oem") or "", old.get("oem_primary"))[0]
+    shown["supplier_code"] = supplier_code_for(old.get("article_number"), old.get("supplier_code"))
+    changes = _history_changes(shown, values)
 
     try:
         with conn.transaction():
@@ -420,30 +571,12 @@ def update_item(conn, item_id: int, data: dict, expected_updated_at=None, wareho
                 cur.execute(
                     f"""
                     UPDATE {items_t}
-                    SET product_name = %s,
-                        main_category = %s,
-                        vehicle_brand = %s,
-                        product_brand = %s,
-                        barcode = %s,
-                        org_article_no = %s,
-                        oem = %s,
-                        quantity = %s,
-                        unit_cost = %s,
-                        currency = %s,
-                        article_number = %s,
-                        shelf_location = %s,
-                        last_inventory_check = %s,
+                    SET {", ".join(c + " = %s" for c in SAVE_COLUMNS)},
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                       AND updated_at IS NOT DISTINCT FROM %s::timestamp
                     """,
-                    (
-                        values["product_name"], values["main_category"], values["vehicle_brand"],
-                        values["product_brand"], values["barcode"], values["org_article_no"],
-                        values["oem"], values["quantity"], values["unit_cost"], values["currency"],
-                        values["article_number"], values["shelf_location"], values["last_inventory_check"],
-                        item_id, lock_ts,
-                    ),
+                    tuple(values[c] for c in SAVE_COLUMNS) + (item_id, lock_ts),
                 )
                 if cur.rowcount == 0:
                     raise AppError(
@@ -457,6 +590,7 @@ def update_item(conn, item_id: int, data: dict, expected_updated_at=None, wareho
     except psycopg.errors.CheckViolation:
         raise AppError("Ogiltig huvudkategori.")
 
+    _komplettera_oe(conn, warehouse, item_id)
     return get_item(conn, item_id, warehouse)
 
 
@@ -781,16 +915,18 @@ def duplicates(conn, warehouse=None):
 # ---------------------------------------------------------------- artikelnummer
 
 def _validate_subcategory(conn, k: str, uu: str):
-    if not k.isdigit() or not (0 <= int(k) <= 9):
+    """Ger (huvudkategorinyckel, underkategori), t.ex. ("L5", "01")."""
+    key = db.normalize_category_key(k)
+    if key is None:
         raise AppError("Välj huvudkategori.")
     if not uu.isdigit():
         raise AppError("Välj underkategori.")
     uu = f"{int(uu):02d}"
     with conn.cursor(row_factory=tuple_row) as cur:
-        cur.execute("SELECT 1 FROM sub_categories WHERE k = %s AND uu = %s", (int(k), uu))
+        cur.execute("SELECT 1 FROM sub_categories WHERE k = %s AND uu = %s", (key, uu))
         if not cur.fetchone():
             raise AppError(f"Underkategori {uu} är inte giltig för vald huvudkategori.")
-    return uu
+    return key, uu
 
 
 def _brand_code(vehicle_brands, multifit):
@@ -825,11 +961,11 @@ def generate_article_number(conn, k: str, uu: str, vehicle_brands, multifit: boo
                             item_id=None, org_article_no=None, overwrite=False,
                             supplier=None, warehouse=None):
     items_t, hist_t, tx_t, cfg = _tables(warehouse)
-    k = (k or "").strip()
-    uu = _validate_subcategory(conn, k, (uu or "").strip())
-    if cfg.get("number_by") == "supplier":
-        # Nya lagret: leverantör istället för fordonsmärke, och bokstaven
-        # (M) direkt framför huvudkategorin - t.ex. M5-02-SMP-000001.
+    k, uu = _validate_subcategory(conn, (k or "").strip(), (uu or "").strip())
+    by_supplier = cfg.get("number_by") == "supplier"
+    if by_supplier:
+        # Leverantör istället för fordonsmärke, och fordonstypen som bokstav
+        # framför huvudkategorin - t.ex. L5-02-SMP-000001.
         mmm = _supplier_code(supplier)
     else:
         mmm = _brand_code(vehicle_brands or [], multifit)
@@ -846,7 +982,8 @@ def generate_article_number(conn, k: str, uu: str, vehicle_brands, multifit: boo
         org = org_article_no.strip()
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
-                f"SELECT id, product_name, article_number FROM {items_t} WHERE TRIM(org_article_no) = %s",
+                f"SELECT id, product_name, article_number FROM {items_t} "
+                "WHERE TRIM(org_article_no) = %s AND NOT archived",
                 (org,),
             )
             rows = cur.fetchall()
@@ -867,7 +1004,7 @@ def generate_article_number(conn, k: str, uu: str, vehicle_brands, multifit: boo
         )
 
     try:
-        nr = db.generate_article_number(conn, f"{cfg.get('number_prefix', '')}{k}", uu, mmm)
+        nr = db.generate_article_number(conn, k, uu, mmm)
     except ValueError as e:
         raise AppError(str(e))
 
@@ -875,8 +1012,14 @@ def generate_article_number(conn, k: str, uu: str, vehicle_brands, multifit: boo
     if target:
         with conn.cursor() as cur:
             cur.execute(
-                f"UPDATE {items_t} SET article_number = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-                (nr, target["id"]),
+                f"""
+                UPDATE {items_t}
+                SET article_number = %s, category_k = %s, category_uu = %s,
+                    supplier_code = CASE WHEN %s THEN %s ELSE supplier_code END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (nr, k, uu, by_supplier, mmm, target["id"]),
             )
         db.log_item_changes(
             conn, target["id"],

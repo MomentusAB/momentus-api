@@ -34,8 +34,11 @@ class SubCategory(BaseModel):
 
 
 class MetaResponse(BaseModel):
-    main_categories: dict            # {"0": "0. MOTOR", ...}
-    vehicle_brands: list[str]
+    main_categories: dict            # {"L0": "L0. MOTOR", ...}
+    vehicle_types: dict = {}         # {"L": "LASTBIL", "T": "TRAILER", "B": "BIL", "A": "ALLMÄNT"}
+    vehicle_brands: list[str]        # alla märken (filtren)
+    vehicle_brands_by_type: dict = {}   # {"L": [...], "B": [...], "A": ["UNIVERSAL"], "": [...]}
+    product_brands: list[str] = []   # kända "Märke Produkt" (förslag i editorn)
     vehicle_brand_codes: dict        # {"VOLVO": "VO", ...}
     currencies: list[str]
     sub_categories: list[SubCategory]
@@ -68,16 +71,34 @@ class ItemOut(BaseModel):
     main_label: str = ""
     sub_label: str = ""
     subcategory: str = ""
+    # Kategorin som gäller (ur artikelnumret, annars den sparade), t.ex. "L5" + "01"
+    category_k: str = ""
+    category_uu: str = ""
+    # Leverantören (koden i artikelnumret, annars den sparade)
+    supplier_code: str = ""
+    supplier_name: str = ""
+    # Märke och OE uppdelade som i artikelfönstret
+    vehicle_brand_primary: str = ""      # "Primärt för"
+    vehicle_brand_other: str = ""        # "Kan även passa", t.ex. "SCANIA/MAN"
+    oem_primary: str = ""                # "OE primärt"
+    oem_other: str = ""                  # "OE kan även passa"
 
 
 class ItemIn(BaseModel):
+    # Editorns version i appen. Äldre appar (utan värde) får inte spara - de
+    # skulle skriva över kategori, märken och leverantör med fel värden.
+    editor_version: int = 0
     product_name: str
-    main_category: str = ""
-    vehicle_brand: str = ""
+    main_category: str = ""              # nyckel ("L5") eller hela etiketten
+    category_uu: str = ""                # underkategori, t.ex. "01"
+    supplier_code: str = ""              # leverantör, t.ex. "SMP"
+    vehicle_brand_primary: str = ""      # "Primärt för" - ett märke
+    vehicle_brand_other: str = ""        # "Kan även passa" - "SCANIA/MAN"
     product_brand: str = ""
     barcode: str = ""
     org_article_no: str = ""
-    oem: str = ""
+    oem_primary: str = ""                # "OE primärt"
+    oem_other: str = ""                  # "OE kan även passa"
     quantity: int = 0
     unit_cost: Optional[float] = None
     currency: str = "SEK"
@@ -161,7 +182,7 @@ class HistoryOut(BaseModel):
 # ---------------------------------------------------------------- artikelnummer
 
 class GenerateArticleNumberRequest(BaseModel):
-    k: str                                   # huvudkategori "0"-"9"
+    k: str                                   # huvudkategori, t.ex. "L5" (gamla "5" = "L5")
     uu: str                                  # underkategori "01".."99"
     vehicle_brands: list[str] = []           # ["VOLVO", "SCANIA"] -> "SCVO"
     multifit: bool = False                   # -> "UNI"

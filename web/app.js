@@ -3,7 +3,7 @@
 
 'use strict';
 
-const APP_VERSION = '2026-10-17d';   // visas på inloggningssidan och under Mer
+const APP_VERSION = '2026-12-30';   // visas på inloggningssidan och under Mer
 
 // ---------------------------------------------------------------- helpers
 
@@ -450,7 +450,7 @@ const InventoryScreen = {
     const f = App.filters;
     const m = App.meta || { main_categories: {}, vehicle_brands: [] };
     const shelves = Array.from(new Set((App.itemsCache || []).map((i) => (i.shelf_location || '').trim()).filter(Boolean))).sort();
-    const cats = Object.keys(m.main_categories).sort();
+    const cats = Object.keys(m.main_categories);
     const sortOpts = [['product_name', 'inventory.sort.name'], ['shelf_location', 'inventory.sort.shelf'], ['quantity', 'inventory.sort.qty'], ['updated_at', 'inventory.sort.updated'], ['last_inventory_check', 'inventory.sort.inventoried']];
     const bg = openModal(`
       ${topbar(t('inventory.filter'))}
@@ -536,6 +536,7 @@ const ItemScreen = {
           ${row(t('field.subCategory'), it.sub_label)}
           ${row(t('field.vehicleBrand'), it.vehicle_brand)}
           ${row(t('field.productBrand'), it.product_brand)}
+          ${row(t('field.supplier'), it.supplier_name)}
           ${row(t('field.orgArticleNo'), it.org_article_no, true)}
           ${row(t('field.oem'), it.oem, true)}
           ${row(t('field.barcode'), it.barcode, true)}
@@ -628,24 +629,29 @@ const Editor = {
     if (!m) { toast(t('net.offline'), true); return; }
     const isNew = !item;
     const v = item || { currency: 'SEK', quantity: 0 };
-    const catKey = item ? (Object.entries(m.main_categories).find(([, l]) => l === item.main_category) || [''])[0] : '';
-    const parts = (v.article_number || '').split('-');
-    let uu = parts.length >= 4 ? parts[1] : '';
-    const brands = new Set((v.vehicle_brand || '').split('/').map((b) => b.trim().toUpperCase()).filter(Boolean));
-    const cats = Object.keys(m.main_categories).sort();
+    // Kategorin som gäller för artikeln (ur artikelnumret, annars den sparade).
+    const catKey = item && m.main_categories[item.category_k] ? item.category_k : '';
+    let uu = item ? (item.category_uu || '') : '';
+    const cats = Object.keys(m.main_categories);
 
-    // Nya lagret: leverantör väljs i stället för "Märke Produkt" (som i
-    // skrivbordsprogrammet). Leverantörens namn sparas som Märke Produkt.
-    const whCfg = App.whCfg();
+    // Leverantören väljs för sig (styr bokstäverna i artikelnumret). Den
+    // påverkar inte "Märke Produkt", som är produktens eget märke.
     const suppliers = m.suppliers || [];
-    const bySupplier = !!(whCfg && whCfg.number_by === 'supplier' && suppliers.length);
-    let supplierCode = '';
-    if (bySupplier) {
-      const code = parts.length >= 4 ? parts[2].trim().toUpperCase() : '';
-      const brandName = (v.product_brand || '').trim().toUpperCase();
-      const hit = suppliers.find((s) => s.code === code) || suppliers.find((s) => s.name.toUpperCase() === brandName) || suppliers[0];
-      supplierCode = hit.code;
-    }
+    const supplierCode = item ? (item.supplier_code || '') : ((suppliers[0] || {}).code || '');
+
+    // Fordonsmärke: ett märke som artikeln primärt är till för, och de
+    // märken den även kan passa. Vilka som går att välja styrs av fordonstypen
+    // (första bokstaven i huvudkategorin): bilmärken för Bil o.s.v.
+    const byType = m.vehicle_brands_by_type || {};
+    let brandPrimary = (v.vehicle_brand_primary || '').trim().toUpperCase();
+    let brandOther = new Set((v.vehicle_brand_other || '').split('/').map((b) => b.trim().toUpperCase()).filter(Boolean));
+    const brandOptions = (catValue, keep) => {
+      const list = (byType[(catValue || '').charAt(0)] || byType[''] || m.vehicle_brands || []).slice();
+      // Märken som redan står på artikeln finns kvar även om de inte hör till typen.
+      const extra = (keep || []).filter((b) => b && !list.includes(b));
+      if (extra.length) { const pos = list.indexOf('UNIVERSAL'); list.splice(pos < 0 ? list.length : pos, 0, ...extra); }
+      return list;
+    };
 
     const bg = openModal(`
       ${topbar(isNew ? t('editor.new') : t('editor.edit'), { actions: `<button class="icon-btn" id="ed-close" aria-label="${esc(t('cancel'))}">✕</button>` })}
@@ -653,9 +659,8 @@ const Editor = {
         <div class="section-title">${esc(t('editor.section.basic'))}</div>
         <div class="card">
           <div class="field"><label>${esc(t('field.productName'))}</label><input id="e-name" value="${esc(v.product_name || '')}" required></div>
-          ${bySupplier
-    ? `<div class="field"><label>${esc(t('field.supplier'))}</label><select id="e-supplier">${suppliers.map((s) => `<option value="${esc(s.code)}" ${supplierCode === s.code ? 'selected' : ''}>${esc(s.code + ' - ' + s.name)}</option>`).join('')}</select></div>`
-    : `<div class="field"><label>${esc(t('field.productBrand'))}</label><input id="e-pbrand" value="${esc(v.product_brand || '')}"></div>`}
+          <div class="field"><label>${esc(t('field.supplier'))}</label><select id="e-supplier"><option value="">${esc(t('none'))}</option>${suppliers.map((s) => `<option value="${esc(s.code)}" ${supplierCode === s.code ? 'selected' : ''}>${esc(s.code + ' - ' + s.name)}</option>`).join('')}</select></div>
+          <div class="field"><label>${esc(t('field.productBrand'))}</label><input id="e-pbrand" list="e-pbrands" value="${esc(v.product_brand || '')}" autocorrect="off"><datalist id="e-pbrands">${(m.product_brands || []).map((b) => `<option value="${esc(b)}">`).join('')}</datalist></div>
           <div class="field"><label>${esc(t('field.shelf'))}</label><input id="e-shelf" class="mono" value="${esc(v.shelf_location || '')}" autocapitalize="characters"></div>
         </div>
         <div class="section-title">${esc(t('editor.section.categories'))}</div>
@@ -663,14 +668,15 @@ const Editor = {
           <div class="field"><label>${esc(t('field.mainCategory'))}</label>
             <select id="e-cat"><option value="">${esc(t('none'))}</option>${cats.map((k) => `<option value="${k}" ${catKey === k ? 'selected' : ''}>${esc(m.main_categories[k])}</option>`).join('')}</select></div>
           <div class="field"><label>${esc(t('field.subCategory'))}</label><select id="e-sub"></select></div>
-          <div class="field"><label>${esc(t('field.vehicleBrand'))}</label>
-            <div class="chips" id="e-brands">${m.vehicle_brands.map((b) => `<button type="button" class="chip ${brands.has(b) ? 'active' : ''}" data-b="${esc(b)}">${esc(b)}</button>`).join('')}</div></div>
+          <div class="field"><label>${esc(t('field.brandPrimary'))}</label><select id="e-bprimary"></select></div>
+          <div class="field"><label>${esc(t('field.brandOther'))}</label><div class="chips" id="e-brands"></div></div>
         </div>
         <div class="section-title">${esc(t('editor.section.identifiers'))}</div>
         <div class="card">
           <div class="field"><label>${esc(t('field.barcode'))}</label><div class="inline"><input id="e-barcode" class="mono" value="${esc(v.barcode || '')}" autocapitalize="characters" autocorrect="off"><button type="button" class="icon-btn" id="e-scan">${ICONS.camera}</button></div></div>
           <div class="field"><label>${esc(t('field.orgArticleNo'))}</label><input id="e-org" class="mono" value="${esc(v.org_article_no || '')}" autocorrect="off" autocapitalize="none"></div>
-          <div class="field"><label>${esc(t('field.oem'))}</label><input id="e-oem" class="mono" value="${esc(v.oem || '')}" autocorrect="off" autocapitalize="none"></div>
+          <div class="field"><label>${esc(t('field.oemPrimary'))}</label><input id="e-oem" class="mono" value="${esc(v.oem_primary || '')}" autocorrect="off" autocapitalize="none"></div>
+          <div class="field"><label>${esc(t('field.oemOther'))}</label><input id="e-oem2" class="mono" value="${esc(v.oem_other || '')}" autocorrect="off" autocapitalize="none"></div>
         </div>
         <div class="section-title">${esc(t('editor.section.stock'))}</div>
         <div class="card">
@@ -695,15 +701,33 @@ const Editor = {
       q('#e-sub').disabled = !subs.length;
     };
     fillSubs();
-    q('#e-cat').onchange = () => { uu = ''; fillSubs(); };
+    // Ritar "Primärt för" och "Kan även passa" för vald fordonstyp.
+    const fillBrands = (keep) => {
+      const list = brandOptions(q('#e-cat').value, keep);
+      if (!list.includes(brandPrimary)) brandPrimary = '';
+      brandOther = new Set([...brandOther].filter((b) => list.includes(b)));
+      q('#e-bprimary').innerHTML = `<option value="">${esc(t('none'))}</option>` + list.map((b) => `<option value="${esc(b)}" ${brandPrimary === b ? 'selected' : ''}>${esc(b)}</option>`).join('');
+      q('#e-brands').innerHTML = list.map((b) => `<button type="button" class="chip ${brandOther.has(b) ? 'active' : ''}" data-b="${esc(b)}">${esc(b)}</button>`).join('');
+      $$('#e-brands .chip', bg).forEach((c) => c.onclick = () => {
+        const b = c.dataset.b;
+        if (brandOther.has(b)) brandOther.delete(b);
+        else {
+          // UNIVERSAL utesluter de andra märkena, och tvärtom.
+          if (b === 'UNIVERSAL') brandOther.clear(); else brandOther.delete('UNIVERSAL');
+          brandOther.add(b);
+        }
+        fillBrands();
+      });
+    };
+    fillBrands([brandPrimary, ...brandOther]);
+    q('#e-bprimary').onchange = () => { brandPrimary = q('#e-bprimary').value; };
+    q('#e-cat').onchange = () => { uu = ''; fillSubs(); fillBrands(); };
     q('#e-sub').onchange = () => { uu = q('#e-sub').value; };
     q('#ed-close').onclick = closeModal;
-    $$('#e-brands .chip', bg).forEach((c) => c.onclick = () => c.classList.toggle('active'));
     $$('#e-cur button', bg).forEach((b) => b.onclick = () => { $$('#e-cur button', bg).forEach((x) => x.classList.remove('active')); b.classList.add('active'); });
     q('#e-today').onclick = () => { q('#e-inv').value = today(); };
     q('#e-scan').onclick = () => Scanner.captureOnce((code) => { q('#e-barcode').value = code.toUpperCase(); });
 
-    const selectedBrands = () => $$('#e-brands .chip.active', bg).map((c) => c.dataset.b);
     const info = (msg) => { const el = q('#e-info'); el.textContent = msg || ''; el.hidden = !msg; };
 
     q('#e-save').onclick = async () => {
@@ -711,14 +735,17 @@ const Editor = {
       const costText = q('#e-cost').value.trim().replace(',', '.');
       const payload = {
         product_name: q('#e-name').value.trim(),
-        main_category: q('#e-cat').value ? m.main_categories[q('#e-cat').value] : '',
-        vehicle_brand: m.vehicle_brands.filter((b) => selectedBrands().includes(b)).join('/'),
-        product_brand: bySupplier
-          ? ((suppliers.find((s) => s.code === q('#e-supplier').value) || {}).name || (v.product_brand || ''))
-          : q('#e-pbrand').value.trim(),
+        editor_version: 2,
+        main_category: q('#e-cat').value,
+        category_uu: q('#e-cat').value ? (q('#e-sub').value || '') : '',
+        supplier_code: q('#e-supplier').value,
+        vehicle_brand_primary: brandPrimary,
+        vehicle_brand_other: [...brandOther].join('/'),
+        product_brand: q('#e-pbrand').value.trim(),
         barcode: q('#e-barcode').value.trim().toUpperCase(),
         org_article_no: q('#e-org').value.trim(),
-        oem: q('#e-oem').value.trim(),
+        oem_primary: q('#e-oem').value.trim(),
+        oem_other: q('#e-oem2').value.trim(),
         quantity: parseInt(q('#e-qty').value || '0', 10),
         unit_cost: costText ? Number(costText) : null,
         currency: $('#e-cur .active', bg).dataset.c,
@@ -930,7 +957,7 @@ const CountScreen = {
 
   renderStart() {
     const m = App.meta || { main_categories: {} };
-    const cats = Object.keys(m.main_categories).sort();
+    const cats = Object.keys(m.main_categories);
     const shelves = Array.from(new Set((App.itemsCache || []).map((i) => (i.shelf_location || '').trim()).filter(Boolean))).sort();
     render(`<div class="screen">
       ${topbar(t('count.title'))}
@@ -1221,8 +1248,8 @@ const ExportScreen = {
     const m = App.meta || { main_categories: {}, vehicle_brands: [], column_definitions: [] };
     const f = App.filters;
     const cols = m.column_definitions.map((c) => c[0]);
-    const colLabel = { shelf_location: 'field.shelf', subcategory: 'field.subCategory', article_number: 'field.articleNumber', vehicle_brand: 'field.vehicleBrand', product_brand: 'field.productBrand', org_article_no: 'field.orgArticleNo', oem: 'field.oem', barcode: 'field.barcode', quantity: 'field.quantity', unit_cost: 'field.unitCost', currency: 'field.currency', last_inventory_check: 'field.lastInventoried' };
-    const cats = Object.keys(m.main_categories).sort();
+    const colLabel = { shelf_location: 'field.shelf', subcategory: 'field.subCategory', article_number: 'field.articleNumber', vehicle_brand: 'field.vehicleBrand', product_brand: 'field.productBrand', supplier_name: 'field.supplier', org_article_no: 'field.orgArticleNo', oem: 'field.oem', barcode: 'field.barcode', quantity: 'field.quantity', unit_cost: 'field.unitCost', currency: 'field.currency', last_inventory_check: 'field.lastInventoried' };
+    const cats = Object.keys(m.main_categories);
     render(`<div class="screen">
       ${topbar(t('export.title'), { back: '#/more' })}
       <div class="content">
