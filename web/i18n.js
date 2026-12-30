@@ -206,6 +206,7 @@ const STRINGS = {
   "count.scope.all": ["Hela lagret", "Entire inventory"],
   "count.start": ["Starta inventering", "Start counting"],
   "count.started": ["Startad %@", "Started %@"],
+  "count.startedBy": ["Startad %@ av %@", "Started %@ by %@"],
   "count.remaining": ["%d av %d kvar", "%d of %d left"],
   "count.progress": ["%d klara", "%d done"],
   "count.searchPrompt": ["Sök i det som är kvar…", "Search remaining items…"],

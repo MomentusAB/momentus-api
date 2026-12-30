@@ -57,6 +57,7 @@ async def lifespan(app: FastAPI):
     with pool.connection() as conn:
         db.ensure_schema(conn)
         auth.ensure_auth_schema(conn)
+        services.ensure_count_schema(conn)
     log.info("Databas ansluten och schema kontrollerat.")
 
     try:
@@ -316,6 +317,26 @@ def save_view(name: str, body: schemas.SavedViewIn, user=Depends(auth.current_us
 def delete_view(name: str, user=Depends(auth.current_user), conn=Depends(get_conn)):
     services.delete_view(conn, name)
     return {"message": f"Vyn {name} togs bort."}
+
+
+# ---------------------------------------------------------------- pågående inventering
+
+@api.get("/count-session", response_model=schemas.CountSessionResponse, tags=["inventering"])
+def get_count_session(user=Depends(auth.current_user), conn=Depends(get_conn)):
+    return {"session": services.get_count_session(conn)}
+
+
+@api.post("/count-session", response_model=schemas.CountSessionResponse, tags=["inventering"])
+def start_count_session(body: schemas.CountSessionStart, user=Depends(auth.current_user), conn=Depends(get_conn)):
+    return {"session": services.start_count_session(
+        conn, user, start_date=body.start_date, shelf=body.shelf,
+        main_category=body.main_category, resumed=body.resumed,
+    )}
+
+
+@api.post("/count-session/{session_id}/end", tags=["inventering"])
+def end_count_session(session_id: int, body: schemas.CountSessionEnd, user=Depends(auth.current_user), conn=Depends(get_conn)):
+    return services.end_count_session(conn, session_id, user, how=body.how)
 
 
 # ---------------------------------------------------------------- export

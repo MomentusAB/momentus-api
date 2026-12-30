@@ -208,6 +208,40 @@ class UsedNumberOut(BaseModel):
     created_at: str      # used_numbers.created_at kan vara TEXT i äldre databaser
 
 
+# ---------------------------------------------------------------- pågående inventering
+
+class CountDiff(BaseModel):
+    id: str                      # "lager:12"
+    name: str = ""
+    before: int
+    after: int
+
+
+class CountSession(BaseModel):
+    id: int
+    start_date: date
+    shelf: str = ""
+    main_category: str = ""
+    started_by: str = ""
+    started_at: Optional[datetime] = None
+    diffs: list[CountDiff] = []
+
+
+class CountSessionResponse(BaseModel):
+    session: Optional[CountSession] = None
+
+
+class CountSessionStart(BaseModel):
+    start_date: Optional[date] = None
+    shelf: str = ""
+    main_category: str = ""
+    resumed: bool = False        # påbörjad i en äldre app-version (låg bara i telefonen)
+
+
+class CountSessionEnd(BaseModel):
+    how: str = "finished"        # "finished" eller "aborted"
+
+
 # ---------------------------------------------------------------- dubbletter
 
 class DuplicateGroup(BaseModel):

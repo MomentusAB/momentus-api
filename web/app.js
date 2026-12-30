@@ -3,7 +3,7 @@
 
 'use strict';
 
-const APP_VERSION = '2026-12-30c';   // visas på inloggningssidan och under Mer
+const APP_VERSION = '2026-12-30d';   // visas på inloggningssidan och under Mer
 
 // ---------------------------------------------------------------- helpers
 
@@ -953,15 +953,58 @@ const CountScreen = {
   // 'category' (som Lager-fliken) eller 'none' (en platt lista).
   group: localStorage.getItem('momentus.count.group') || 'shelf',
 
-  key() { return 'momentus.count.' + App.warehouse; },
-  session() { try { return JSON.parse(localStorage.getItem(this.key()) || 'null'); } catch { return null; } },
-  saveSession(sess) { if (sess) localStorage.setItem(this.key(), JSON.stringify(sess)); else localStorage.removeItem(this.key()); },
+  // Den pågående inventeringen ligger på servern och är gemensam: den som
+  // öppnar Inventera ser den och fortsätter där den förra slutade, från vilken
+  // telefon och vilket konto som helst.
+  sess: null,
+  session() { return this.sess; },
+
+  /** Hämtar den pågående inventeringen (eller null) från servern. */
+  async sync() {
+    let s = (await API.get('/count-session')).session;
+    if (!s) {
+      // Påbörjad i en äldre version av appen, då den bara låg i telefonen:
+      // lyft upp den till servern så att den blir gemensam.
+      let old = null;
+      try { old = JSON.parse(localStorage.getItem('momentus.count.all') || 'null'); } catch { /* trasig - hoppa över */ }
+      if (old && old.startDate) {
+        s = (await API.post('/count-session', { start_date: old.startDate, shelf: old.shelf || '', main_category: old.main_category || '', resumed: true })).session;
+      }
+    }
+    ['all', 'lager', 'legacy'].forEach((k) => localStorage.removeItem('momentus.count.' + k));
+    this.sess = s ? { id: s.id, startDate: s.start_date, shelf: s.shelf, main_category: s.main_category, startedBy: s.started_by, diffs: s.diffs || [] } : null;
+    return this.sess;
+  },
+
+  /** Uppdaterar listan med det som räknats på andra telefoner. Körs med
+      jämna mellanrum och när appen tas fram igen. */
+  async refresh() {
+    if (location.hash !== '#/count' || this.busy || $('.modal-bg') || !API.token) return;
+    const had = this.sess ? this.sess.id : null;
+    try { await this.sync(); } catch { return; }
+    if (location.hash !== '#/count' || $('.modal-bg')) return;
+    if ((this.sess ? this.sess.id : null) !== had) { this.items = null; this.draw(); return; }   // startad eller avslutad på en annan telefon
+    if (this.sess) this.load();
+  },
 
   isDone(item, sess) { return !!item.last_inventory_check && item.last_inventory_check >= sess.startDate; },
   remaining(sess) { return (this.items || []).filter((i) => !this.isDone(i, sess)); },
   done(sess) { return (this.items || []).filter((i) => this.isDone(i, sess)); },
 
-  render() {
+  async render() {
+    // Visa något direkt, och hämta sedan inventeringen som pågår.
+    if (!$('#ct-list') && !$('#ct-start')) {
+      render(`<div class="screen">${topbar(t('count.title'))}<div class="content"><div class="empty">${esc(t('loading'))}</div></div>${tabbar('count')}</div>`);
+    }
+    try { await this.sync(); } catch (e) {
+      if (location.hash === '#/count') { render(`<div class="screen">${topbar(t('count.title'))}<div class="content"><div class="empty">${esc(e.message)}</div></div>${tabbar('count')}</div>`); }
+      return;
+    }
+    if (location.hash !== '#/count') return;    // hann byta flik under tiden
+    this.draw();
+  },
+
+  draw() {
     const sess = this.session();
     if (!sess) { this.renderStart(); return; }
     render(`<div class="screen">
@@ -1010,8 +1053,12 @@ const CountScreen = {
     </div>`);
     // Hyllistan bygger på senast laddade lagerlista - hämta den om den saknas.
     if (!App.itemsCache) API.get('/items').then((r) => { App.itemsCache = r.items; if (location.hash === '#/count' && !this.session()) this.renderStart(); }).catch(() => {});
-    $('#ct-start').onclick = () => {
-      this.saveSession({ startDate: today(), shelf: $('#ct-shelf').value, main_category: $('#ct-cat').value, diffs: [] });
+    $('#ct-start').onclick = async () => {
+      const btn = $('#ct-start'); btn.disabled = true;
+      try {
+        // Har någon annan hunnit starta en inventering får man den i stället.
+        await API.post('/count-session', { start_date: today(), shelf: $('#ct-shelf').value, main_category: $('#ct-cat').value });
+      } catch (e) { btn.disabled = false; toast(e.message, true); return; }
       this.search = ''; this.showDone = false; this.items = null;
       this.render();
     };
@@ -1052,7 +1099,7 @@ const CountScreen = {
 
     const pct = total ? Math.round(doneList.length / total * 100) : 0;
     $('#ct-progress').innerHTML = `
-      <div class="count-progress-text"><b>${esc(t('count.remaining', total - doneList.length, total))}</b><span class="muted small">${esc(t('count.started', sess.startDate))}${sess.shelf ? ' · ' + esc(sess.shelf) : ''}</span></div>
+      <div class="count-progress-text"><b>${esc(t('count.remaining', total - doneList.length, total))}</b><span class="muted small">${esc(sess.startedBy ? t('count.startedBy', sess.startDate, sess.startedBy) : t('count.started', sess.startDate))}${sess.shelf ? ' · ' + esc(sess.shelf) : ''}</span></div>
       <div class="bar"><div style="width:${pct}%"></div></div>`;
 
     let html = '';
@@ -1109,12 +1156,6 @@ const CountScreen = {
     if (shelf !== undefined) body.shelf_location = shelf;
     const r = await API.post(`/items/${item.id}/count`, body, whQ(item));
     Object.assign(item, r.item);
-    const sess = this.session();
-    if (sess) {
-      sess.diffs = (sess.diffs || []).filter((d) => d.id !== itemKey(item));
-      if (r.delta !== 0) sess.diffs.push({ id: itemKey(item), name: item.product_name, before: r.qty_before, after: counted });
-      this.saveSession(sess);
-    }
     if (r.delta !== 0) toast(t('count.diff', r.qty_before, counted, (r.delta > 0 ? '+' : '') + r.delta));
     return r;
   },
@@ -1190,12 +1231,22 @@ const CountScreen = {
     $('#cm-abort', bg).onclick = async () => {
       closeModal();
       if (!await confirmDialog(t('count.abort'), t('count.abort.confirm'), t('count.abort'))) return;
-      this.saveSession(null); this.items = null; this.render();
+      await this.end('aborted');
     };
   },
 
+  /** Stänger den gemensamma inventeringen (för alla telefoner). */
+  async end(how) {
+    const sess = this.session();
+    try { if (sess) await API.post(`/count-session/${sess.id}/end`, { how }); } catch (e) { toast(e.message, true); return; }
+    this.sess = null; this.items = null; this.render();
+  },
+
   async finish() {
-    const sess = this.session(); if (!sess) return;
+    // Hämta det senaste först: avvikelserna räknas ut på servern och tar med
+    // det som räknats på andra telefoner.
+    try { await this.sync(); } catch (e) { toast(e.message, true); return; }
+    const sess = this.session(); if (!sess) { this.items = null; this.draw(); return; }
     const rem = this.remaining(sess);
     if (rem.length && !await confirmDialog(t('count.finish.confirm'), t('count.finish.message', rem.length), t('count.finish'), false)) return;
     const diffs = sess.diffs || [];
@@ -1203,19 +1254,24 @@ const CountScreen = {
       ${topbar(t('count.summary.title'), { actions: `<button class="icon-btn" id="cf-close">✕</button>` })}
       <div class="content">
         <div class="card"><div class="row"><b>${esc(t('count.summary.counted', this.done(sess).length))}</b></div>
-          <div class="row muted small">${esc(t('count.started', sess.startDate))}${sess.shelf ? ' · ' + esc(sess.shelf) : ''}</div></div>
+          <div class="row muted small">${esc(sess.startedBy ? t('count.startedBy', sess.startDate, sess.startedBy) : t('count.started', sess.startDate))}${sess.shelf ? ' · ' + esc(sess.shelf) : ''}</div></div>
         <div class="section-title">${esc(t('count.summary.diffs'))}</div>
         <div class="card">${diffs.length ? diffs.map((d) => `<div class="row"><span class="label">${esc(d.name)}</span>
           <span class="value" style="font-variant-numeric:tabular-nums">${d.before} → ${d.after} <b class="${d.after > d.before ? 'in-ink' : 'out-ink'}">(${d.after > d.before ? '+' : ''}${d.after - d.before})</b></span></div>`).join('')
         : `<div class="row muted">${esc(t('count.summary.noDiffs'))}</div>`}</div>
         ${rem.length ? `<div class="section-title">${esc(t('count.summary.remaining'))}</div><div class="card">${rem.map((i) => `<div class="row"><span class="label">${esc(i.product_name)}</span><span class="value small">${esc(i.shelf_location || '')}</span></div>`).join('')}</div>` : ''}
-        <button class="btn primary big" id="cf-ok">${esc(t('done'))}</button>
+        <button class="btn primary big" id="cf-ok">${esc(t('count.finish'))}</button>
       </div>`);
-    const end = () => { closeModal(); this.saveSession(null); this.items = null; this.render(); };
-    $('#cf-ok', bg).onclick = end;
-    $('#cf-close', bg).onclick = end;
+    // "Klar" avslutar inventeringen för alla. Krysset stänger bara
+    // sammanfattningen - inventeringen ligger kvar och kan fortsättas.
+    $('#cf-ok', bg).onclick = () => { closeModal(); this.end('finished'); };
+    $('#cf-close', bg).onclick = closeModal;
   },
 };
+
+// Håll inventeringslistan aktuell när flera räknar samtidigt.
+setInterval(() => CountScreen.refresh(), 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) CountScreen.refresh(); });
 
 // ---------------------------------------------------------------- more
 
