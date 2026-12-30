@@ -3,7 +3,7 @@
 
 'use strict';
 
-const APP_VERSION = '2026-12-30b';   // visas på inloggningssidan och under Mer
+const APP_VERSION = '2026-12-30c';   // visas på inloggningssidan och under Mer
 
 // ---------------------------------------------------------------- helpers
 
@@ -298,6 +298,23 @@ function itemRowHtml(item) {
   </button>`;
 }
 
+// Samlar artiklar som delar minst ett OE-nummer (som i skrivbordsprogrammet).
+// Ger en lista av grupper i samma ordning som artiklarna kom; en artikel utan
+// OE-nummer, eller som är ensam om sina, blir en egen grupp.
+function groupByOE(items) {
+  const parent = items.map((_, i) => i);
+  const root = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const first = new Map();
+  items.forEach((it, i) => {
+    for (const key of it.oe_keys || []) {
+      if (first.has(key)) { const a = root(i), b = root(first.get(key)); if (a !== b) parent[Math.max(a, b)] = Math.min(a, b); } else first.set(key, i);
+    }
+  });
+  const groups = new Map();
+  items.forEach((it, i) => { const r = root(i); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(it); });
+  return Array.from(groups.values());
+}
+
 function txRowHtml(tx, showItem) {
   const cls = tx.action_type === 'IN' ? 'in' : tx.action_type === 'OUT' ? 'out' : 'undo';
   const inner = `<div class="label">
@@ -395,6 +412,22 @@ const InventoryScreen = {
 
       const searching = !!App.filters.search.trim();
       this.groupKeys = [];
+      // Artiklarna i en lista, med de som delar OE-nummer samlade under en
+      // rad som visar sammanlagt antal och fälls ut till de enskilda produkterna.
+      const oeRows = (list) => groupByOE(list).map((g) => {
+        if (g.length === 1) return itemRowHtml(g[0]);
+        const key = 'o:' + g.map(itemKey).join('|');
+        const isOpen = searching || this.open.has(key);
+        const i = this.groupKeys.push(key) - 1;
+        const total = g.reduce((n, it) => n + (it.quantity || 0), 0);
+        return `<button class="row-btn item-row oe-toggle ${isOpen ? 'open' : ''}" data-gi="${i}" aria-expanded="${isOpen}">
+          <div class="main">
+            <div class="name">${esc(g[0].product_name)}</div>
+            <div class="meta">${g[0].oe_first ? `<span class="artno">${esc(g[0].oe_first)}</span>` : ''}<span>${esc(t('inventory.products', g.length))}</span></div>
+          </div>
+          <div class="qty ${total === 0 ? 'zero' : ''}">${total}</div>
+        </button>${isOpen ? `<div class="oe-items">${g.map(itemRowHtml).join('')}</div>` : ''}`;
+      }).join('');
       const toggle = (key, cls, label, count, isOpen) => {
         const i = this.groupKeys.push(key) - 1;
         return `<button class="group-toggle ${cls} ${isOpen ? 'open' : ''}" data-gi="${i}" aria-expanded="${isOpen}">
@@ -423,7 +456,7 @@ const InventoryScreen = {
           const subKey = 's:' + main + '|' + sub;
           const subOpen = searching || this.open.has(subKey);
           html += toggle(subKey, 'sub', sub, subs.get(sub).length, subOpen);
-          if (subOpen) html += `<div class="card group-items">${subs.get(sub).map(itemRowHtml).join('')}</div>`;
+          if (subOpen) html += `<div class="card group-items">${oeRows(subs.get(sub))}</div>`;
         }
       }
     } else {
@@ -431,7 +464,7 @@ const InventoryScreen = {
     }
     el.innerHTML = html;
 
-    $$('.group-toggle', el).forEach((b) => b.onclick = () => {
+    $$('.group-toggle, .oe-toggle', el).forEach((b) => b.onclick = () => {
       const key = this.groupKeys[Number(b.dataset.gi)];
       if (this.open.has(key)) this.open.delete(key); else this.open.add(key);
       this.renderList();

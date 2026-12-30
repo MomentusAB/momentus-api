@@ -85,6 +85,8 @@ class ItemOut(BaseModel):
     vehicle_brand_other: str = ""        # "Kan även passa", t.ex. "SCANIA/MAN"
     oem_primary: str = ""                # "OE primärt"
     oem_other: str = ""                  # "OE kan även passa"
+    oe_keys: list[str] = []              # OE-numren utan skiljetecken (för att samla per OE-nummer)
+    oe_first: str = ""                   # första OE-numret som det är skrivet
 
 
 class ItemIn(BaseModel):

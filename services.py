@@ -11,6 +11,7 @@ och row_factory=dict_row (se main.py), precis som db.get_connection(use_dict_row
 
 import io
 import os
+import re
 import tempfile
 from datetime import date, datetime
 
@@ -231,6 +232,10 @@ def _decorate(row, subcat_map, cfg):
     oe_primary, oe_other = db.dela_oe(item.get("oem") or "", item.get("oem_primary"))
     item["oem_primary"] = oe_primary
     item["oem_other"] = oe_other
+    # OE-numren utan skiljetecken, för att samla artiklar som delar OE-nummer
+    # (ett gemensamt nummer räcker), och det första numret som det är skrivet.
+    item["oe_keys"] = sorted({db.oe_nyckel(n) for n in db.dela_oe_nummer(item.get("oem") or "")} - {""})
+    item["oe_first"] = db.forsta_oe_nummer(item.get("oem") or "")
     return item
 
 
@@ -325,6 +330,14 @@ def list_items(conn, search=None, main_category=None, vehicle_brand=None,
 
     def sort_value(i):
         v = i.get(sort_key)
+        if sort_key == "shelf_location":
+            # Hyllorna i den ordning man går: A1-2 före A1-10. Artiklar utan
+            # hyllplats hamnar sist.
+            text = (v or "").strip().lower()
+            if not text:
+                return (1, [])
+            return (0, [(0, int(part), "") if part.isdigit() else (1, 0, part)
+                        for part in re.split(r"(\d+)", text) if part])
         if v is None:
             return (1, "")
         if isinstance(v, (int, float)):

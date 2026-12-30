@@ -239,3 +239,9 @@ body.modal-open { overflow: hidden; }
 /* Lagret artikeln ligger i (visas bara för Gamla lagret) och rubriken per fordonstyp */
 .wh-tag { display: inline-block; font-size: 11px; color: var(--ink-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; }
 .type-title { margin-top: 14px; font-size: 12px; letter-spacing: 0.06em; }
+
+/* Artiklar samlade per OE-nummer: samlingsraden och produkterna under den */
+.oe-toggle { background: #FAF8FD; }
+.oe-toggle .name { font-weight: 700; }
+.oe-items { border-left: 3px solid var(--line); margin-left: 10px; }
+.oe-items .row-btn { border-top: 1px solid var(--line); }
